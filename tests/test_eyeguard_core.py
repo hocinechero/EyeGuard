@@ -1107,6 +1107,60 @@ class TestBreakAndToastWindowBehavior(unittest.TestCase):
                 self.assertEqual(ver, "124.0.2478.80")
                 self.assertEqual(custom_dir, str(app_root))
 
+    def test_native_cursor_tinter_pixels_and_software_filter_mode_sync(self):
+        from core import cursor_tinter, crash_guard
+
+        # 1. Pixel transform preserves alpha and scales BGRA channels accurately
+        # Pixel 0: opaque white (B=255, G=255, R=255, A=255); Pixel 1: transparent (0,0,0,0)
+        src = bytes([255, 255, 255, 255, 0, 0, 0, 0])
+        tinted = cursor_tinter.tint_bgra_pixels(src, 1.0, 0.5, 0.0)
+        self.assertEqual(list(tinted[:4]), [0, 128, 255, 255])
+        self.assertEqual(list(tinted[4:8]), [0, 0, 0, 0])
+
+        # Grayscale cursor transform converts colored pixel to luma before tinting
+        blue_px = bytes([255, 0, 0, 255])
+        gray_tinted = cursor_tinter.tint_bgra_pixels(blue_px, 1.0, 1.0, 1.0, grayscale=True)
+        self.assertEqual(gray_tinted[0], gray_tinted[1])
+        self.assertEqual(gray_tinted[1], gray_tinted[2])
+        self.assertEqual(gray_tinted[3], 255)
+
+        # Visibility floor keeps ultra-dimmed cursor trackable while preserving pure red hue
+        r, g, b = cursor_tinter.clamp_cursor_rgb(0.02, 0.0, 0.0, min_peak=0.18)
+        self.assertAlmostEqual(r, 0.18, places=3)
+        self.assertEqual(g, 0.0)
+        self.assertEqual(b, 0.0)
+
+        # 2. Gamma engine tints cursor even when software_filter_mode=True (software_dwm)
+        eng = gamma_engine.EyeGuardGammaEngine()
+        self.addCleanup(eng.shutdown)
+        eng.software_filter_mode = True
+        eng.set_tint_cursor(True)
+        eng.set_display(2700, 70, smooth=False)
+        self.assertTrue(eng.wait_idle(2.0))
+        self.assertEqual(eng.get_active_backend(), "software_dwm")
+        self.assertTrue(eng._cursor_tinter.is_tinted)
+
+        # Toggling tint_cursor=False restores native white cursor immediately
+        eng.set_tint_cursor(False)
+        self.assertTrue(eng.wait_idle(2.0))
+        self.assertFalse(eng._cursor_tinter.is_tinted)
+
+        # Re-enable with Deep Crimson and verify reset restores cursor
+        eng.set_tint_cursor(True)
+        eng.set_deep_crimson(True)
+        self.assertTrue(eng.wait_idle(2.0))
+        self.assertTrue(eng._cursor_tinter.is_tinted)
+        eng.reset()
+        self.assertTrue(eng.wait_idle(2.0))
+        self.assertFalse(eng._cursor_tinter.is_tinted)
+
+        # 3. Crash-guard emergency restore calls SPI_SETCURSORS (0x0057)
+        with patch.object(crash_guard, "user32") as m_u32, \
+             patch.object(crash_guard, "gdi32"):
+            m_u32.GetDC.return_value = 0
+            crash_guard.emergency_restore_display(reset_hw_brightness=False)
+            m_u32.SystemParametersInfoW.assert_called_with(0x0057, 0, None, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -139,6 +139,12 @@ def emergency_restore_display(reset_hw_brightness: bool = False):
         except Exception:
             pass
 
+    # 4. Restore native Windows system cursors in case hardware cursor tinting was active
+    try:
+        user32.SystemParametersInfoW(0x0057, 0, None, 0)  # SPI_SETCURSORS
+    except Exception:
+        pass
+
 
 def run_watchdog(parent_pid: int, sentinel_path: str):
     """Monitors parent_pid until termination, then triggers recovery if sentinel is absent."""

@@ -25,7 +25,7 @@ DEFAULT_CONFIG = {
         "smooth_transition": True,
         "software_filter_mode": False,
         "standard_calibration_mode": True,
-        "software_mouse_cursor": False,
+        "software_mouse_cursor": True,
         "keep_background_green": False,
         "deep_crimson": False,
         "tint_cursor": True

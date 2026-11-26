@@ -10,6 +10,11 @@ import time
 from ctypes import wintypes
 from typing import Dict, List, Optional, Tuple
 
+try:
+    from core.cursor_tinter import Win32CursorTinter
+except Exception:
+    Win32CursorTinter = None
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 gdi32 = ctypes.windll.gdi32
@@ -235,6 +240,7 @@ class EyeGuardGammaEngine:
         self._monitor_dcs: Dict[str, int] = {}
         self._last_ramp_sig: Dict[str, bytes] = {}
         self._lut_active = False
+        self._cursor_tinter = Win32CursorTinter() if Win32CursorTinter is not None else None
 
         self._original_gamma_ramp: Optional[GAMMA_RAMP] = None
         self._original_monitor_ramps: Dict[str, GAMMA_RAMP] = {}
@@ -647,6 +653,63 @@ class EyeGuardGammaEngine:
             return False
         return self._lut_low_verified.get("__primary__") is False
 
+    def _compute_cursor_tint_rgb(
+        self,
+        k_val: float,
+        eff_b: float,
+        mode: str,
+        sat: float,
+        grayscale: bool,
+    ) -> Tuple[float, float, float, bool]:
+        """Computes target hardware-cursor RGB multipliers matching the active filter/theme."""
+        rf, gf, bf = kelvin_to_rgb_extended(k_val)
+        if self.green_background:
+            rf *= 0.78
+            gf *= 0.93
+            bf *= 0.80
+
+        base_rgb = [0.78, 0.0, 0.0] if self.deep_crimson else [rf, gf, bf]
+        theme_info = AUTHENTIC_READING_THEMES.get(mode)
+        is_gray_cursor = bool(grayscale or sat < 0.05)
+
+        if mode == "custom":
+            bg = parse_color_hex(self.custom_bg_hex, [1.0, 1.0, 1.0])
+            txt = parse_color_hex(self.custom_txt_hex, [0.0, 0.0, 0.0])
+            peak_rgb = [max(bg[c], txt[c]) * base_rgb[c] * eff_b for c in range(3)]
+        elif theme_info and not theme_info.get("is_normal"):
+            if theme_info.get("e_ink"):
+                is_gray_cursor = True
+                peak_rgb = [base_rgb[c] * eff_b for c in range(3)]
+            else:
+                bg = list(theme_info.get("bg", [1.0, 1.0, 1.0]))
+                txt = list(theme_info.get("txt", [0.0, 0.0, 0.0]))
+                peak_rgb = [max(bg[c], txt[c]) * base_rgb[c] * eff_b for c in range(3)]
+        else:
+            peak_rgb = [base_rgb[c] * eff_b for c in range(3)]
+
+        return peak_rgb[0], peak_rgb[1], peak_rgb[2], is_gray_cursor
+
+    def _sync_cursor_tint(
+        self,
+        k_val: float,
+        eff_b: float,
+        mode: str,
+        sat: float,
+        grayscale: bool,
+        force: bool = True,
+    ):
+        tinter = getattr(self, "_cursor_tinter", None)
+        if tinter is None:
+            return
+        try:
+            if not self.tint_cursor:
+                tinter.restore()
+                return
+            r, g, b, is_gray = self._compute_cursor_tint_rgb(k_val, eff_b, mode, sat, grayscale)
+            tinter.apply_tint(r, g, b, grayscale=is_gray, force=force)
+        except Exception:
+            pass
+
     def _apply_display_state(
         self,
         kelvin: float,
@@ -655,6 +718,7 @@ class EyeGuardGammaEngine:
         invert: bool,
         target_monitor: Optional[str],
         color_mode: str,
+        force_cursor: bool = True,
     ):
         with self._apply_lock:
             k_val = max(0.0, min(6500.0, float(kelvin)))
@@ -677,6 +741,8 @@ class EyeGuardGammaEngine:
             if is_clean_identity:
                 self._uninit_dwm()
                 self._restore_original_hardware_lut(target_monitor)
+                if getattr(self, "_cursor_tinter", None) is not None:
+                    self._cursor_tinter.restore()
                 self._active_backend = "identity"
                 self._applied_kelvin = 6500.0
                 self._applied_brightness = 1.0
@@ -685,7 +751,7 @@ class EyeGuardGammaEngine:
             clamp_floor = self._should_clamp_lut_floor(target_monitor)
 
             # Normal full-sat path (Normal mode, sat >= 0.99, not grayscale, not invert, not software_filter_mode)
-            # When self.tint_cursor is True: runs on 100% pure hardware_lut (0% DWM overhead)
+            # When self.tint_cursor is True: runs on 100% pure hardware_lut (0% DWM overhead) + native cursor tint
             if self.tint_cursor and (not self.software_filter_mode) and self._is_lut_eligible(mode, grayscale, invert, sat) and sat >= 0.99:
                 lut_b = max(self.LUT_SAFE_FLOOR, eff_b) if clamp_floor else eff_b
                 ramp = self._build_ramp(
@@ -717,6 +783,7 @@ class EyeGuardGammaEngine:
                         self._active_backend = "hardware_lut"
                         self._applied_kelvin = k_val
                         self._applied_brightness = b_val
+                        self._sync_cursor_tint(k_val, eff_b, mode, sat, grayscale, force=force_cursor)
                         return
                     else:
                         rem_b = max(self.MIN_HARDWARE_FLOOR, min(1.0, eff_b / max(self.MIN_HARDWARE_FLOOR, lut_b)))
@@ -734,11 +801,12 @@ class EyeGuardGammaEngine:
                         self._active_backend = "hybrid_lut_dwm"
                         self._applied_kelvin = k_val
                         self._applied_brightness = b_val
+                        self._sync_cursor_tint(k_val, eff_b, mode, sat, grayscale, force=force_cursor)
                         return
 
             # Generalized Hybrid LUT+DWM (Themes, Invert, Grayscale, sat < 1.0, or sub-20% dimming)
             # Tints hardware cursor across ALL modes by loading peak ambient tone into GPU LUT
-            # and normalizing DWM color matrix by the LUT scale.
+            # and applying native cursor tint so MPO / WDDM 3.x drivers never leave cursor bright white.
             if self.tint_cursor and (not self.software_filter_mode):
                 rf, gf, bf = kelvin_to_rgb_extended(k_val)
                 if self.green_background:
@@ -797,10 +865,12 @@ class EyeGuardGammaEngine:
                     self._active_backend = "hybrid_lut_dwm"
                     self._applied_kelvin = k_val
                     self._applied_brightness = b_val
+                    self._sync_cursor_tint(k_val, eff_b, mode, sat, grayscale, force=force_cursor)
                     return
 
             # Full Software DWM fallback (tint_cursor=False, software_filter_mode=True, or LUT blocked by driver)
-            # Hardware LUT is restored to 100% linear, rendering Windows hardware cursor crisp un-tinted white.
+            # Hardware LUT is restored to 100% linear; native cursor tinter handles tinting when tint_cursor=True
+            # or restores crisp un-tinted white cursor when tint_cursor=False.
             if self._lut_active:
                 self._restore_original_hardware_lut(target_monitor)
             self._apply_dwm_color_effect(
@@ -815,6 +885,7 @@ class EyeGuardGammaEngine:
             self._active_backend = "software_dwm"
             self._applied_kelvin = k_val
             self._applied_brightness = b_val
+            self._sync_cursor_tint(k_val, eff_b, mode, sat, grayscale, force=force_cursor)
 
     def _worker_loop(self):
         while self._running:
@@ -856,14 +927,16 @@ class EyeGuardGammaEngine:
                         ease = 1.0 - (1.0 - t_ratio) ** 2
                         ik = start_k + (k_val - start_k) * ease
                         ib = start_b + (b_val - start_b) * ease
-                        self._apply_display_state(ik, ib, grayscale, invert, target_monitor, color_mode)
+                        self._apply_display_state(
+                            ik, ib, grayscale, invert, target_monitor, color_mode, force_cursor=(step_i == steps)
+                        )
                         self._pump_win32_messages()
                         if step_i < steps:
                             rem_wait = 0.016 - (time.perf_counter() - t_step0)
                             if rem_wait > 0.0005 and self._cancel_smooth.wait(timeout=rem_wait):
                                 break
                 else:
-                    self._apply_display_state(k_val, b_val, grayscale, invert, target_monitor, color_mode)
+                    self._apply_display_state(k_val, b_val, grayscale, invert, target_monitor, color_mode, force_cursor=True)
                     self._pump_win32_messages()
             except Exception:
                 pass
@@ -1337,6 +1410,8 @@ class EyeGuardGammaEngine:
         """Sets whether the hardware mouse cursor is tinted to match the active screen filter/theme."""
         self.tint_cursor = bool(enabled)
         self.software_mouse_cursor = self.tint_cursor
+        if not self.tint_cursor and getattr(self, "_cursor_tinter", None) is not None:
+            self._cursor_tinter.restore()
         return self.set_display(
             self._current_kelvin,
             self._current_brightness * 100.0,
@@ -1366,6 +1441,8 @@ class EyeGuardGammaEngine:
 
         with self._apply_lock:
             self._restore_original_hardware_lut()
+            if getattr(self, "_cursor_tinter", None) is not None:
+                self._cursor_tinter.restore()
 
     def reset_all_monitors(self):
         return self.reset()
@@ -1386,6 +1463,8 @@ class EyeGuardGammaEngine:
 
         self._uninit_dwm()
         self._restore_original_hardware_lut()
+        if getattr(self, "_cursor_tinter", None) is not None:
+            self._cursor_tinter.restore()
         self._close_monitor_dcs()
         self._active_backend = "identity"
 

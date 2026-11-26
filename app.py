@@ -319,7 +319,7 @@ class EyeGuardApp:
         self.gamma_engine.smooth_transition = bool(scr_cfg.get("smooth_transition", True))
         self.gamma_engine.software_filter_mode = bool(scr_cfg.get("software_filter_mode", False))
         self.gamma_engine.standard_calibration_mode = bool(scr_cfg.get("standard_calibration_mode", True))
-        self.gamma_engine.software_mouse_cursor = bool(scr_cfg.get("software_mouse_cursor", False))
+        self.gamma_engine.software_mouse_cursor = self.tint_cursor
 
         self.circadian_active = bool(cir_cfg.get("enabled", False))
         self._filter_disabled_until_ts: Optional[float] = None
@@ -1256,6 +1256,7 @@ class EyeGuardApp:
     def set_tint_cursor(self, enabled: bool):
         self.tint_cursor = bool(enabled)
         self.config_mgr.set("screen", "tint_cursor", self.tint_cursor)
+        self.config_mgr.set("screen", "software_mouse_cursor", self.tint_cursor)
         self.gamma_engine.set_tint_cursor(self.tint_cursor)
         return {"tint_cursor": self.tint_cursor}
 
@@ -2094,7 +2095,8 @@ class EyeGuardApp:
         self.gamma_engine.smooth_transition = bool(scr.get("smooth_transition", True))
         self.gamma_engine.software_filter_mode = bool(scr.get("software_filter_mode", False))
         self.gamma_engine.standard_calibration_mode = bool(scr.get("standard_calibration_mode", True))
-        self.gamma_engine.software_mouse_cursor = bool(scr.get("software_mouse_cursor", False))
+        self.config_mgr.set("screen", "software_mouse_cursor", self.tint_cursor)
+        self.gamma_engine.software_mouse_cursor = self.tint_cursor
         self.gamma_engine.tint_cursor = self.tint_cursor
         self.gamma_engine.reset_lut_capability_cache()
         self.current_k = max(self._get_min_kelvin(), min(6500, self.current_k))
