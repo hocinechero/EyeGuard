@@ -1881,16 +1881,30 @@
             border: 1px solid var(--border-default);
         }
 
+        body.in-break-mode {
+            background: #071318 !important;
+            overflow: hidden !important;
+        }
+        body.in-break-mode > *:not(#break-overlay) {
+            visibility: hidden !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+        }
+
         .break-overlay-container {
             position: fixed;
             inset: 0;
+            width: 100vw;
+            height: 100vh;
             z-index: 99999;
-            background: rgba(10, 9, 13, 0.88);
+            background: rgba(10, 9, 13, 0.96);
             backdrop-filter: blur(26px);
             display: none;
             align-items: center;
             justify-content: center;
-            padding: 24px;
+            padding: 20px;
+            box-sizing: border-box;
+            overflow: hidden;
             /* Always lock Break & Alert overlays to crisp dark-sanctuary tokens regardless of Light Linen UI mode */
             --text-primary: #f7f4ef;
             --text-secondary: #d4cdc4;
@@ -1912,6 +1926,9 @@
         .break-modal-glass {
             max-width: 480px;
             width: 100%;
+            max-height: calc(100vh - 28px);
+            overflow-y: auto;
+            box-sizing: border-box;
             background: var(--bg-surface-solid);
             border: 1px solid var(--border-default);
             border-radius: 30px;
@@ -1941,6 +1958,14 @@
             padding: 4px 12px;
             border-radius: var(--r-pill);
             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        #break-overlay.is-windowed {
+            padding: 10px;
+        }
+        #break-overlay.is-windowed .break-modal-glass {
+            padding: 18px 20px;
+            gap: 10px;
+            max-height: calc(100vh - 20px);
         }
         #break-overlay.is-windowed #break-24h-clock {
             display: none !important;
@@ -6324,10 +6349,21 @@
             'radial-gradient(circle at 60% 40%, rgba(20, 184, 166, 0.92), rgba(11, 25, 36, 0.98))'
         ];
 
+        window.__eyeguardBreakPaintedId = null;
+
         window.onBreakTrigger = function(breakType, durationSec, modeOverride, breakMeta) {
             const meta = breakMeta || {};
-            if (meta.id && lastHandledBreakId === meta.id) return;
-            if (meta.id) lastHandledBreakId = meta.id;
+            const breakId = meta.id || null;
+            if (breakId && lastHandledBreakId === breakId) {
+                if (window.__eyeguardBreakPaintedId !== breakId) {
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        if (lastHandledBreakId === breakId) window.__eyeguardBreakPaintedId = breakId;
+                    }));
+                }
+                return;
+            }
+            if (breakId) lastHandledBreakId = breakId;
+            window.__eyeguardBreakPaintedId = null;
 
             activeBreakType = breakType || 'blink_20_20';
             const dur = Math.max(1, parseInt(durationSec) || 20);
@@ -6395,12 +6431,9 @@
                 }
             }
 
-            // Apply transparency & fade speed
-            const transPct = meta.transparency || (document.getElementById('opt-brk-trans') ? parseInt(document.getElementById('opt-brk-trans').value) : 100) || 100;
-            overlay.style.opacity = String(Math.max(0.5, Math.min(1.0, transPct / 100.0)));
-            const fadeMode = meta.fade || (document.getElementById('opt-brk-fade') ? document.getElementById('opt-brk-fade').value : 'fast') || 'fast';
-            const fadeDur = fadeMode === 'slow' ? '1.1s' : (fadeMode === 'normal' ? '0.6s' : '0.25s');
-            overlay.style.transition = `opacity ${fadeDur} ease`;
+            // Keep overlay fully opaque inside WebView (native Win32 window alpha handles translucency cleanly)
+            overlay.style.opacity = '1';
+            overlay.style.transition = 'none';
 
             // Password protection & postpone availability
             const usePwd = !!meta.use_password || (document.getElementById('opt-end-pwd') && document.getElementById('opt-end-pwd').checked);
@@ -6467,9 +6500,17 @@
             breakCountdownInterval = setInterval(() => {
                 remaining--;
                 if (remaining <= 0) {
+                    remaining = 0;
+                    updateCount();
                     clearInterval(breakCountdownInterval);
                     breakCountdownInterval = null;
-                    window.onBreakEnd();
+                    // Let Python _exit_fullscreen_kiosk_mode cloak/hide the window FIRST so dashboard never flashes
+                    const finishedId = breakId;
+                    setTimeout(() => {
+                        if (finishedId && lastHandledBreakId === finishedId) {
+                            window.onBreakEnd();
+                        }
+                    }, 2500);
                 } else {
                     updateCount();
                 }
@@ -6493,11 +6534,16 @@
             overlay.style.display = 'flex';
             overlay.classList.add('active');
             void overlay.offsetHeight;
-            overlay.style.transition = `opacity ${fadeDur} ease`;
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                if (!breakId || lastHandledBreakId === breakId) {
+                    window.__eyeguardBreakPaintedId = breakId || true;
+                }
+            }));
         };
 
         window.onBreakEnd = function() {
             lastHandledBreakId = null;
+            window.__eyeguardBreakPaintedId = null;
             if (breakCountdownInterval) {
                 clearInterval(breakCountdownInterval);
                 breakCountdownInterval = null;
@@ -6506,17 +6552,14 @@
                 clearInterval(breakBreathingInterval);
                 breakBreathingInterval = null;
             }
-            document.body.classList.remove('in-break-mode');
             const overlay = document.getElementById('break-overlay');
             if (overlay) {
+                overlay.style.transition = 'none';
                 overlay.classList.remove('active');
                 overlay.style.opacity = '';
-                setTimeout(() => {
-                    if (!overlay.classList.contains('active')) {
-                        overlay.style.display = 'none';
-                    }
-                }, 300);
+                overlay.style.display = 'none';
             }
+            document.body.classList.remove('in-break-mode');
         };
 
         async function skipBreak(passwordAttempt) {

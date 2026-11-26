@@ -240,6 +240,7 @@ class MagicWindowEngine:
 
         self._on_rule_trigger = on_rule_trigger
         self._active_rule_mode: Optional[str] = None
+        self._active_rule_hwnd: int = 0
         self._modified_hwnds: Dict[int, int] = {}  # hwnd -> original exstyle
         self._pinned_hwnds: set = set()
 
@@ -470,9 +471,17 @@ class MagicWindowEngine:
             if not needs_watch:
                 if self._active_rule_mode is not None:
                     self._active_rule_mode = None
+                    self._active_rule_hwnd = 0
                     if self._on_rule_trigger:
                         try:
                             self._on_rule_trigger(None)
+                        except Exception:
+                            pass
+                if self._reading_app_was_focused:
+                    self._reading_app_was_focused = False
+                    if self.on_reading_app_focus:
+                        try:
+                            self.on_reading_app_focus(False)
                         except Exception:
                             pass
                 self._wake_event.clear()
@@ -493,10 +502,25 @@ class MagicWindowEngine:
                 if hwnd:
                     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
 
-                if pid.value != self._own_pid:
+                if pid.value == self._own_pid:
+                    # If user switched to EyeGuard itself (or the ruled app closed behind it),
+                    # clear any active app-rule or reading-app override so EyeGuard UI is never stuck tinted/inverted.
+                    if self._active_rule_mode is not None:
+                        self._active_rule_mode = None
+                        self._active_rule_hwnd = 0
+                        if self._on_rule_trigger:
+                            self._on_rule_trigger(None)
+                    if self._reading_app_was_focused:
+                        self._reading_app_was_focused = False
+                        if self.on_reading_app_focus:
+                            try:
+                                self.on_reading_app_focus(False)
+                            except Exception:
+                                pass
+                else:
                     desired_mode: Optional[str] = None
                     # 1. Check Fullscreen Bypass first if enabled
-                    if self.disable_fullscreen and is_foreground_fullscreen(hwnd):
+                    if self.disable_fullscreen and hwnd and is_foreground_fullscreen(hwnd):
                         desired_mode = "exclude"
                     # 2. Check Custom App Rules if enabled
                     elif self.auto_dark_enabled and exe_name:
@@ -504,13 +528,14 @@ class MagicWindowEngine:
 
                     if desired_mode != self._active_rule_mode:
                         self._active_rule_mode = desired_mode
+                        self._active_rule_hwnd = hwnd if desired_mode is not None else 0
                         if self._on_rule_trigger:
                             self._on_rule_trigger(desired_mode)
 
                     # 3. Check Dedicated Reading App Scope
                     if self.reading_theme_scope == "app" and self.reading_theme_target_app:
                         tgt = self.reading_theme_target_app.strip().lower()
-                        is_target_focused = (exe_name.lower() == tgt)
+                        is_target_focused = bool(exe_name) and (exe_name.lower() == tgt)
                         if is_target_focused != self._reading_app_was_focused:
                             self._reading_app_was_focused = is_target_focused
                             if self.on_reading_app_focus:

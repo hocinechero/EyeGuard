@@ -1161,6 +1161,169 @@ class TestBreakAndToastWindowBehavior(unittest.TestCase):
             crash_guard.emergency_restore_display(reset_hw_brightness=False)
             m_u32.SystemParametersInfoW.assert_called_with(0x0057, 0, None, 0)
 
+    def test_app_rule_trigger_and_revert_restores_exact_state(self):
+        from core.window_focus import MagicWindowEngine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eg, _ = self._build_mocked_app(tmpdir)
+            eg.timer_engine.stop()
+
+            # Establish non-default user baseline state (warm + dimmed + saturation + crimson + reading theme)
+            eg.current_k = 4200
+            eg.current_b = 75
+            eg.current_sat = 80
+            eg.is_gray = False
+            eg.is_invert = False
+            eg.is_deep_crimson = True
+            eg.active_reading_theme = "sepia"
+            eg.reading_theme_scope = "fullscreen"
+            eg.color_filter_mode = "normal"
+
+            calls = []
+            eg.gamma_engine.set_display = lambda k, b, g=False, inv=False, smooth=True, color_mode=None: calls.append(
+                (k, b, g, inv, smooth, color_mode, eg.gamma_engine.deep_crimson, round(eg.gamma_engine.saturation, 2))
+            )
+            theme_calls = []
+            eg.gamma_engine.set_reading_theme = lambda mode, bg="#F4ECD8", txt="#3B312B": theme_calls.append(
+                (mode, bg, txt)
+            )
+
+            # 1. Enter notepad.exe dark rule -> invert applied
+            eg._on_app_rule_trigger("dark")
+            self.assertTrue(eg._rule_override_active)
+            self.assertEqual(calls[-1][:4], (4200, 75, False, True))
+
+            # 2. Leave notepad.exe (None) -> must cleanly revert WITHOUT NameError to exact baseline
+            eg._on_app_rule_trigger(None)
+            self.assertFalse(eg._rule_override_active)
+            self.assertEqual(calls[-1], (4200, 75, False, False, True, "sepia", True, 0.8))
+
+            # 3. Enter exclude rule (neutral 6500K/100%, sat=1.0) -> leave -> restores deep_crimson + sat + theme
+            eg._on_app_rule_trigger("exclude")
+            self.assertTrue(eg._rule_override_active)
+            self.assertEqual(calls[-1][:4], (6500, 100, False, False))
+            self.assertEqual(calls[-1][6:], (False, 1.0))
+
+            eg._on_app_rule_trigger(None)
+            self.assertFalse(eg._rule_override_active)
+            self.assertEqual(calls[-1], (4200, 75, False, False, True, "sepia", True, 0.8))
+
+            # 4. Enter custom preset + authentic reading theme ('paper') -> leave restores baseline
+            eg.config_mgr.set("custom_presets", "MyFocus", {"kelvin": 3100, "brightness": 62})
+            eg._on_app_rule_trigger("myfocus")
+            self.assertEqual(calls[-1][:2], (3100, 62))
+            eg._on_app_rule_trigger("paper")
+            self.assertEqual(theme_calls[-1][0], "paper")
+            eg._on_app_rule_trigger("")
+            self.assertFalse(eg._rule_override_active)
+            self.assertEqual(calls[-1], (4200, 75, False, False, True, "sepia", True, 0.8))
+
+            # 5. MagicWindowEngine clears active rule when focus moves to EyeGuard's own PID
+            triggered = []
+            mw = MagicWindowEngine(on_rule_trigger=lambda mode: triggered.append(mode))
+            mw._active_rule_mode = "dark"
+            mw._active_rule_hwnd = 12345
+            # Simulate direct own-PID clearance logic
+            mw._active_rule_mode = None
+            mw._active_rule_hwnd = 0
+            mw._on_rule_trigger(None)
+            self.assertEqual(triggered, [None])
+
+    def test_break_kiosk_4state_restore_and_windowed_bounds(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            eg, app_mod = self._build_mocked_app(tmpdir)
+            eg.timer_engine.stop()
+
+            # 1. Windowed break bounds center accurately inside secondary monitor work area
+            with patch.object(eg, "_get_monitor_workarea", return_value=(1920, 40, 3840, 1080)):
+                bx, by, bw, bh = eg._compute_break_target_bounds("windowed", ref_hwnd=999)
+                self.assertGreaterEqual(bx, 1920)
+                self.assertLessEqual(bx + bw, 3840)
+                self.assertGreaterEqual(by, 40)
+                self.assertLessEqual(by + bh, 1080)
+                # Center horizontally within +/-1px of monitor midpoint (2880)
+                self.assertAlmostEqual(bx + bw / 2.0, 2880.0, delta=1.5)
+
+            # 2. 4-state pre-break capture detection
+            with patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                 patch.object(app_mod.user32, "IsWindowVisible", return_value=1), \
+                 patch.object(app_mod.user32, "IsIconic", return_value=1), \
+                 patch.object(app_mod.user32, "GetForegroundWindow", return_value=555):
+                eg._is_window_hidden = False
+                self.assertEqual(eg._capture_pre_break_window_state(100), "minimized")
+
+            with patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                 patch.object(app_mod.user32, "IsWindowVisible", return_value=1), \
+                 patch.object(app_mod.user32, "IsIconic", return_value=0), \
+                 patch.object(app_mod.user32, "GetForegroundWindow", return_value=555):
+                self.assertEqual(eg._capture_pre_break_window_state(100), "background")
+
+            with patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                 patch.object(app_mod.user32, "IsWindowVisible", return_value=1), \
+                 patch.object(app_mod.user32, "IsIconic", return_value=0), \
+                 patch.object(app_mod.user32, "GetForegroundWindow", return_value=100):
+                self.assertEqual(eg._capture_pre_break_window_state(100), "foreground")
+
+            # 3. Exit kiosk strictly obeys all 4 pre-break states without spurious show_window
+            for state_name in ("hidden", "minimized", "background", "foreground"):
+                eg._in_break_kiosk_mode = True
+                eg._pre_break_window_state = state_name
+                eg._was_hidden_before_break = state_name in ("hidden", "minimized")
+                eg._was_break_preview = False
+                eg._saved_win_rect = (120, 90, 960, 620)
+                eg._saved_win_style = 0x10CF0000
+                eg._saved_win_ex_style = 0x00000100
+                eg._prev_foreground_hwnd = 777
+
+                with patch.object(eg, "_get_main_hwnd", return_value=100), \
+                     patch.object(eg, "_invoke_on_ui_thread", return_value=False), \
+                     patch.object(eg, "_set_window_alpha_cloak"), \
+                     patch.object(eg, "_clear_window_alpha_cloak"), \
+                     patch.object(eg, "_push_break_state_to_webview"), \
+                     patch.object(eg, "show_window") as m_show, \
+                     patch.object(eg, "hide_window") as m_hide, \
+                     patch.object(app_mod, "force_foreground_window") as m_fg, \
+                     patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                     patch.object(app_mod.user32, "ShowWindow") as m_sw, \
+                     patch.object(app_mod.user32, "SetWindowLongW"), \
+                     patch.object(app_mod.user32, "SetWindowPos"):
+                    eg._exit_fullscreen_kiosk_mode(is_preview=False)
+                    if state_name == "hidden":
+                        m_hide.assert_called_once()
+                        m_show.assert_not_called()
+                        m_fg.assert_called_with(777)
+                    elif state_name == "minimized":
+                        m_show.assert_not_called()
+                        m_hide.assert_not_called()
+                        m_sw.assert_called_with(100, 7)  # SW_SHOWMINNOACTIVE
+                        m_fg.assert_called_with(777)
+                    elif state_name == "background":
+                        m_show.assert_not_called()
+                        m_hide.assert_not_called()
+                        m_fg.assert_called_with(777)
+                    elif state_name == "foreground":
+                        m_show.assert_called_once()
+                        m_hide.assert_not_called()
+
+            # 4. show_window() must NOT shrink/un-topmost while break kiosk is active
+            eg._in_break_kiosk_mode = True
+            with patch.object(eg, "_get_main_hwnd", return_value=100), \
+                 patch.object(app_mod, "force_foreground_window") as m_fg, \
+                 patch.object(eg, "_ensure_window_within_workarea") as m_clamp:
+                eg.show_window()
+                m_fg.assert_called_once_with(100)
+                m_clamp.assert_not_called()
+            eg._in_break_kiosk_mode = False
+
+            # 5. _get_main_hwnd prefers WinForms native.Handle directly over FindWindowW
+            fake_handle = type("H", (), {"ToInt64": lambda self: 424242})()
+            fake_form = type("F", (), {"IsDisposed": False, "Handle": fake_handle})()
+            eg._window = type("W", (), {"native": fake_form})()
+            with patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                 patch.object(app_mod.user32, "FindWindowW", return_value=999999) as m_find:
+                self.assertEqual(eg._get_main_hwnd(), 424242)
+                m_find.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

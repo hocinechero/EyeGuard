@@ -32,7 +32,11 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from config import ConfigManager, DEFAULT_CONFIG, _is_running_unit_tests
-from core.gamma_engine import EyeGuardGammaEngine, kelvin_to_rgb_extended
+from core.gamma_engine import (
+    EyeGuardGammaEngine,
+    kelvin_to_rgb_extended,
+    AUTHENTIC_READING_THEMES,
+)
 from core.idle_detector import IdleDetector
 from core.timer_engine import BreakTimerEngine, TimerState
 from core.solar_engine import SolarEngine
@@ -367,11 +371,14 @@ class EyeGuardApp:
         self._active_break = None
         self._in_break_kiosk_mode = False
         self._was_hidden_before_break = False
+        self._pre_break_window_state: Optional[str] = None
         self._is_window_hidden = False
         self._prev_foreground_hwnd = None
         self._saved_win_rect = None
         self._saved_win_style = None
         self._saved_win_ex_style = None
+        self._saved_form_meta = None
+        self._break_ui_lock = threading.RLock()
 
         # Connect Timer Engine Callbacks
         self.timer_engine.on_break_trigger = self._on_break_trigger
@@ -435,7 +442,30 @@ class EyeGuardApp:
         self._window = val
 
     def _get_main_hwnd(self) -> int:
-        return int(user32.FindWindowW(None, "EyeGuard") or 0)
+        # Prefer the exact WinForms native handle directly (immune to Explorer folders or other windows titled "EyeGuard")
+        win = self._window
+        form = getattr(win, "native", None) if win is not None else None
+        if form is not None:
+            try:
+                if not getattr(form, "IsDisposed", False):
+                    handle = getattr(form, "Handle", None)
+                    if handle is not None:
+                        val = int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle)
+                        if val and user32.IsWindow(val):
+                            return val
+            except Exception:
+                pass
+        # Fallback: FindWindowW verified against our own PID
+        try:
+            hwnd = int(user32.FindWindowW(None, "EyeGuard") or 0)
+            if hwnd and user32.IsWindow(hwnd):
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == os.getpid():
+                    return hwnd
+        except Exception:
+            pass
+        return 0
 
     def _ensure_window_within_workarea(self, hwnd: int):
         """
@@ -519,8 +549,16 @@ class EyeGuardApp:
             pass
 
     def show_window(self):
-        self._is_window_hidden = False
         hwnd = self._get_main_hwnd()
+        if getattr(self, "_in_break_kiosk_mode", False):
+            # Never shrink or un-topmost an active fullscreen/windowed break kiosk
+            if hwnd:
+                try:
+                    force_foreground_window(hwnd)
+                except Exception:
+                    pass
+            return
+        self._is_window_hidden = False
         if hwnd:
             try:
                 user32.SetWindowPos(
@@ -560,6 +598,139 @@ class EyeGuardApp:
                 pass
 
 
+    def _get_virtual_screen_bounds(self) -> Tuple[int, int, int, int]:
+        """Returns exact bounding box (x, y, w, h) spanning all connected displays."""
+        try:
+            vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+            vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+            vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+            vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return (int(vx), int(vy), int(vw), int(vh))
+        except Exception:
+            pass
+        pw = user32.GetSystemMetrics(0) or 1920
+        ph = user32.GetSystemMetrics(1) or 1080
+        return (0, 0, int(pw), int(ph))
+
+    def _get_monitor_workarea(self, ref_hwnd: Optional[int] = None) -> Tuple[int, int, int, int]:
+        """Returns (left, top, right, bottom) rcWork for the active or primary display."""
+        try:
+            class _BMONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            hmon = 0
+            if ref_hwnd and user32.IsWindow(ref_hwnd):
+                hmon = user32.MonitorFromWindow(ref_hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if not hmon:
+                pt = wintypes.POINT()
+                if user32.GetCursorPos(ctypes.byref(pt)):
+                    hmon = user32.MonitorFromPoint(pt, 2)
+            if not hmon:
+                hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY
+            if hmon:
+                mi = _BMONITORINFO()
+                mi.cbSize = ctypes.sizeof(_BMONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    if rc.right > rc.left and rc.bottom > rc.top:
+                        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+        except Exception:
+            pass
+        pw = int(user32.GetSystemMetrics(0) or 1920)
+        ph = int(user32.GetSystemMetrics(1) or 1080)
+        return (0, 0, pw, ph)
+
+    def _compute_break_target_bounds(
+        self, mode: str = "fullscreen", ref_hwnd: Optional[int] = None
+    ) -> Tuple[int, int, int, int]:
+        """Computes exact pixel bounds (x, y, w, h) for fullscreen/strict or centered windowed break."""
+        if mode == "windowed":
+            wl, wt, wr, wb = self._get_monitor_workarea(ref_hwnd)
+            work_w = max(480, wr - wl)
+            work_h = max(380, wb - wt)
+            target_w = min(work_w - 32, max(540, min(760, int(work_w * 0.48))))
+            target_h = min(work_h - 40, max(460, min(680, int(work_h * 0.68))))
+            target_x = wl + (work_w - target_w) // 2
+            target_y = wt + (work_h - target_h) // 2
+            return (int(target_x), int(target_y), int(target_w), int(target_h))
+        return self._get_virtual_screen_bounds()
+
+    def _capture_pre_break_window_state(self, hwnd: int) -> str:
+        """
+        Captures the exact window state before a break triggers:
+          - 'hidden'     : closed/minimized to system tray
+          - 'minimized'  : minimized to Windows taskbar (IsIconic)
+          - 'background' : open on desktop, behind another active app
+          - 'foreground' : currently the active foreground window
+        """
+        if self._is_window_hidden or not hwnd or not user32.IsWindow(hwnd):
+            return "hidden"
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return "hidden"
+            if user32.IsIconic(hwnd):
+                return "minimized"
+            fg = user32.GetForegroundWindow()
+            if fg == hwnd:
+                return "foreground"
+            return "background"
+        except Exception:
+            return "hidden" if self._is_window_hidden else "background"
+
+    def _invoke_on_ui_thread(self, fn) -> bool:
+        """Executes WinForms Form layout/visibility mutations synchronously on the WinForms STA thread."""
+        win = self._window
+        form = getattr(win, "native", None) if win is not None else None
+        if form is None:
+            return False
+        try:
+            if getattr(form, "IsDisposed", False):
+                return False
+            if getattr(form, "InvokeRequired", False):
+                from System import Action
+
+                form.Invoke(Action(fn))
+            else:
+                fn()
+            return True
+        except Exception:
+            return False
+
+    def _set_window_alpha_cloak(self, hwnd: int, alpha: int) -> None:
+        """Sets per-window alpha via isolated WinDLL (0 = invisible cloak, 255 = opaque)."""
+        if not hwnd or not user32.IsWindow(hwnd):
+            return
+        try:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            ex = u32.GetWindowLongW(hwnd, -20)
+            if not (ex & 0x00080000):  # WS_EX_LAYERED
+                u32.SetWindowLongW(hwnd, -20, ex | 0x00080000)
+            u32.SetLayeredWindowAttributes(hwnd, 0, max(0, min(255, int(alpha))), 0x00000002)
+        except Exception:
+            pass
+
+    def _clear_window_alpha_cloak(self, hwnd: int, orig_ex_style: Optional[int]) -> None:
+        """Restores original extended style cleanly after uncloaking."""
+        if not hwnd or not user32.IsWindow(hwnd):
+            return
+        try:
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.SetLayeredWindowAttributes(hwnd, 0, 255, 0x00000002)
+            if orig_ex_style is not None:
+                u32.SetWindowLongW(hwnd, -20, orig_ex_style)
+            else:
+                ex = u32.GetWindowLongW(hwnd, -20)
+                if ex & 0x00080000:
+                    u32.SetWindowLongW(hwnd, -20, ex & ~0x00080000)
+        except Exception:
+            pass
+
     def _get_primary_monitor_center_pct(self) -> Tuple[float, float]:
         """
         Calculates the geometric center of the Primary Monitor expressed as percentages
@@ -567,10 +738,7 @@ class EyeGuardApp:
         windowlet always appears centered on the main monitor.
         """
         try:
-            vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-            vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
-            vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-            vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+            vx, vy, vw, vh = self._get_virtual_screen_bounds()
             pw = user32.GetSystemMetrics(0)   # SM_CXSCREEN (Primary monitor width)
             ph = user32.GetSystemMetrics(1)   # SM_CYSCREEN (Primary monitor height)
             if vw > 0 and vh > 0 and pw > 0 and ph > 0:
@@ -621,170 +789,324 @@ class EyeGuardApp:
         if wait_ms > 0:
             done.wait(timeout=wait_ms / 1000.0)
 
-    def _get_normal_window_rect(self, hwnd: int) -> Tuple[int, int, int, int]:
-        if user32.IsIconic(hwnd):
-            class WINDOWPLACEMENT(ctypes.Structure):
-                _fields_ = [
-                    ("length", wintypes.UINT),
-                    ("flags", wintypes.UINT),
-                    ("showCmd", wintypes.UINT),
-                    ("ptMinPosition", wintypes.POINT),
-                    ("ptMaxPosition", wintypes.POINT),
-                    ("rcNormalPosition", wintypes.RECT),
-                ]
+    def _wait_for_break_paint(self, break_id: Optional[int], timeout_ms: float = 480.0) -> None:
+        """Waits until WebView2 confirms 2 animation frames of the break screen painted while cloaked."""
+        win = self._window
+        if not win or not hasattr(win, "evaluate_js") or _is_running_unit_tests() or not break_id:
+            return
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        check_js = f"window.__eyeguardBreakPaintedId === {int(break_id)}"
+        while time.monotonic() < deadline:
+            res_holder = [False]
+            done = threading.Event()
 
+            def _probe():
+                try:
+                    res_holder[0] = bool(win.evaluate_js(check_js))
+                except Exception:
+                    res_holder[0] = False
+                finally:
+                    done.set()
+
+            threading.Thread(target=_probe, daemon=True).start()
+            done.wait(timeout=0.08)
+            if res_holder[0]:
+                return
+            time.sleep(0.025)
+
+    def _get_normal_window_rect(self, hwnd: int) -> Tuple[int, int, int, int]:
+        class WINDOWPLACEMENT(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.UINT),
+                ("flags", wintypes.UINT),
+                ("showCmd", wintypes.UINT),
+                ("ptMinPosition", wintypes.POINT),
+                ("ptMaxPosition", wintypes.POINT),
+                ("rcNormalPosition", wintypes.RECT),
+            ]
+
+        if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
             wp = WINDOWPLACEMENT()
             wp.length = ctypes.sizeof(WINDOWPLACEMENT)
             if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
                 nr = wp.rcNormalPosition
-                w = max(740, nr.right - nr.left)
-                h = max(500, nr.bottom - nr.top)
-                return (nr.left, nr.top, w, h)
+                w = max(540, nr.right - nr.left)
+                h = max(420, nr.bottom - nr.top)
+                if w < 10000 and h < 10000:
+                    return (nr.left, nr.top, w, h)
         rc = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rc))
-        return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+        return (rc.left, rc.top, max(540, rc.right - rc.left), max(420, rc.bottom - rc.top))
 
     def _enter_fullscreen_kiosk_mode(self, transparency_pct: int = 100, mode: str = "fullscreen"):
-        hwnd = self._get_main_hwnd()
-        if not hwnd:
-            return
-        try:
-            if not getattr(self, "_in_break_kiosk_mode", False):
-                self._saved_win_rect = self._get_normal_window_rect(hwnd)
-                self._saved_win_style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
-                self._saved_win_ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        with self._break_ui_lock:
+            hwnd = self._get_main_hwnd()
+            if not hwnd:
+                return
+            try:
+                if not getattr(self, "_in_break_kiosk_mode", False):
+                    if self._pre_break_window_state is None:
+                        self._pre_break_window_state = self._capture_pre_break_window_state(hwnd)
+                    self._saved_win_rect = self._get_normal_window_rect(hwnd)
+                    self._saved_win_style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+                    self._saved_win_ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
 
-            # Multi-monitor bounds strictly for break fullscreen
-            vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-            vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
-            vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-            vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-            pw = user32.GetSystemMetrics(0)   # SM_CXSCREEN (Primary monitor width)
-            ph = user32.GetSystemMetrics(1)   # SM_CYSCREEN (Primary monitor height)
-            if vw <= 0 or vh <= 0:
-                vx, vy = 0, 0
-                vw = pw if pw > 0 else 1920
-                vh = ph if ph > 0 else 1080
+                ref_h = getattr(self, "_prev_foreground_hwnd", None)
+                target_x, target_y, target_w, target_h = self._compute_break_target_bounds(
+                    mode=mode, ref_hwnd=ref_h
+                )
 
-            if mode == "windowed":
-                # Windowed card mode covers 45-50% of the active/primary display centered
-                disp_w = pw if pw > 0 else vw
-                disp_h = ph if ph > 0 else vh
-                target_w = max(580, int(disp_w * 0.46))
-                target_h = max(460, int(disp_h * 0.52))
-                target_x = max(0, (disp_w - target_w) // 2)
-                target_y = max(0, (disp_h - target_h) // 2)
-            else:
-                target_x, target_y = vx, vy
-                target_w, target_h = vw, vh
+                # Step 1: Cloak window at alpha=0 BEFORE showing/resizing (physically prevents dashboard flash)
+                self._set_window_alpha_cloak(hwnd, 0)
 
-            was_visible = bool(user32.IsWindowVisible(hwnd))
-            was_iconic = bool(user32.IsIconic(hwnd))
+                # Step 2: Apply borderless geometry + WebView2 Fill layout on WinForms STA UI thread
+                def _apply_kiosk_form():
+                    import System.Windows.Forms as WinForms
+                    from System.Drawing import Rectangle, Size
 
-            # Switch to borderless WS_POPUP and apply break geometry while hidden (prevents dashboard flash)
-            if not was_visible or was_iconic:
-                user32.SetWindowLongW(hwnd, -16, 0x80000000)  # WS_POPUP (hidden)
+                    form = self._window.native
+                    if self._saved_form_meta is None:
+                        self._saved_form_meta = {
+                            "border_style": form.FormBorderStyle,
+                            "min_size": form.MinimumSize,
+                            "max_size": form.MaximumSize,
+                            "top_most": form.TopMost,
+                            "bounds": form.Bounds,
+                            "window_state": form.WindowState,
+                        }
+                    form.SuspendLayout()
+                    form.MinimumSize = Size(0, 0)
+                    form.MaximumSize = Size(0, 0)
+                    form.StartPosition = WinForms.FormStartPosition.Manual
+                    if form.WindowState != WinForms.FormWindowState.Normal:
+                        form.WindowState = WinForms.FormWindowState.Normal
+                    form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+                    form.TopMost = True
+                    form.Bounds = Rectangle(target_x, target_y, target_w, target_h)
+                    if not form.Visible:
+                        form.Show()
+                    form.Bounds = Rectangle(target_x, target_y, target_w, target_h)
+                    wv = getattr(form, "webview", None)
+                    if wv is not None:
+                        try:
+                            wv.Dock = WinForms.DockStyle.Fill
+                            wv.Bounds = form.ClientRectangle
+                        except Exception:
+                            pass
+                    form.ResumeLayout(True)
+                    form.PerformLayout()
+
+                used_winforms = self._invoke_on_ui_thread(_apply_kiosk_form)
+
+                # Enforce exact pixel geometry via Win32 (handles multi-monitor negative coordinates cleanly)
+                user32.SetWindowLongW(hwnd, -16, 0x90000000)  # WS_POPUP | WS_VISIBLE
                 user32.SetWindowPos(
                     hwnd,
                     ctypes.c_void_p(-1),  # HWND_TOPMOST
-                    target_x, target_y, target_w, target_h,
-                    0x0020 | 0x0010,  # SWP_FRAMECHANGED | SWP_NOACTIVATE
+                    target_x,
+                    target_y,
+                    target_w,
+                    target_h,
+                    0x0020 | 0x0040 | 0x0010,  # SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
                 )
-                if was_iconic:
-                    user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE clears minimized state cleanly
+                if not used_winforms and self._window:
+                    try:
+                        self._window.show()
+                    except Exception:
+                        pass
+                    user32.SetWindowLongW(hwnd, -16, 0x90000000)
+                    user32.SetWindowPos(
+                        hwnd,
+                        ctypes.c_void_p(-1),
+                        target_x,
+                        target_y,
+                        target_w,
+                        target_h,
+                        0x0020 | 0x0040 | 0x0010,
+                    )
 
-            # WS_POPUP | WS_VISIBLE = 0x90000000
-            user32.SetWindowLongW(hwnd, -16, 0x90000000)
-            user32.SetWindowPos(
-                hwnd,
-                ctypes.c_void_p(-1),  # HWND_TOPMOST
-                target_x, target_y, target_w, target_h,
-                0x0020 | 0x0040,  # SWP_FRAMECHANGED | SWP_SHOWWINDOW
-            )
-            if not was_visible and self._window:
-                try:
-                    self._window.show()
-                except Exception:
-                    pass
-                user32.SetWindowLongW(hwnd, -16, 0x90000000)
-                user32.SetWindowPos(
-                    hwnd,
-                    ctypes.c_void_p(-1),
-                    target_x, target_y, target_w, target_h,
-                    0x0020 | 0x0040,
-                )
+                self._is_window_hidden = False
+                self._in_break_kiosk_mode = True
 
-            self._is_window_hidden = False
-            self._in_break_kiosk_mode = True
-            force_foreground_window(hwnd)
-        except Exception:
-            pass
+                # Step 3: Ensure WebView2 (now awake & sized while invisible at alpha=0) paints break UI
+                brk = self._active_break
+                if brk:
+                    self._push_break_state_to_webview(brk, wait_ms=260.0)
+                    self._wait_for_break_paint(brk.get("id"), timeout_ms=480.0)
+
+                # Step 4: Reveal the already-painted break overlay cleanly
+                pct = max(50, min(100, int(transparency_pct or 100)))
+                if pct >= 99:
+                    self._clear_window_alpha_cloak(hwnd, self._saved_win_ex_style)
+                else:
+                    self._set_window_alpha_cloak(hwnd, int(round((pct / 100.0) * 255)))
+
+                force_foreground_window(hwnd)
+            except Exception:
+                # Never leave the window permanently stuck at alpha=0 on an unexpected error
+                self._clear_window_alpha_cloak(hwnd, self._saved_win_ex_style)
 
     def _exit_fullscreen_kiosk_mode(self, is_preview: bool = False):
-        if not getattr(self, "_in_break_kiosk_mode", False) and not self._saved_win_rect:
-            return
-        self._in_break_kiosk_mode = False
-        self._push_break_state_to_webview(None, wait_ms=0.0)
-        hwnd = self._get_main_hwnd()
-        was_hidden = getattr(self, "_was_hidden_before_break", True)
-        is_preview = is_preview or getattr(self, "_was_break_preview", False)
-        should_stay_visible = is_preview or not was_hidden
+        with self._break_ui_lock:
+            if not getattr(self, "_in_break_kiosk_mode", False) and not self._saved_win_rect:
+                return
+            self._in_break_kiosk_mode = False
+            hwnd = self._get_main_hwnd()
 
-        try:
-            if hwnd and self._saved_win_rect:
-                x, y, w, h = self._saved_win_rect
-                style = self._saved_win_style or 0x10CF0000  # WS_OVERLAPPEDWINDOW
-                ex_style = getattr(self, "_saved_win_ex_style", None)
-                if ex_style is not None:
-                    user32.SetWindowLongW(hwnd, -20, ex_style)
-                user32.SetWindowLongW(hwnd, -16, style)
+            was_hidden_flag = getattr(self, "_was_hidden_before_break", True)
+            pre_state = getattr(self, "_pre_break_window_state", None)
+            if pre_state is None:
+                pre_state = "hidden" if was_hidden_flag else "foreground"
+            is_preview = bool(is_preview or getattr(self, "_was_break_preview", False))
 
-                if should_stay_visible:
-                    # Keep window open at its previous coordinates
-                    user32.SetWindowPos(
-                        hwnd,
-                        ctypes.c_void_p(-2),  # HWND_NOTOPMOST
-                        x,
-                        y,
-                        max(460, w),
-                        max(360, h),
-                        0x0040 | 0x0020,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED
-                    )
-                else:
-                    # Hide window back to system tray
-                    user32.SetWindowPos(
-                        hwnd,
-                        ctypes.c_void_p(-2),  # HWND_NOTOPMOST
-                        x,
-                        y,
-                        max(460, w),
-                        max(360, h),
-                        0x0080 | 0x0020,  # SWP_HIDEWINDOW | SWP_FRAMECHANGED
-                    )
+            # Preview always returns to the open dashboard; otherwise strictly honor pre-break state
+            target_state = "foreground" if is_preview else pre_state
+
+            saved_rect = self._saved_win_rect
+            saved_style = self._saved_win_style
+            saved_ex_style = self._saved_win_ex_style
+            saved_form_meta = self._saved_form_meta
+            prev_fg = getattr(self, "_prev_foreground_hwnd", None)
+
             self._saved_win_rect = None
             self._saved_win_style = None
             self._saved_win_ex_style = None
+            self._saved_form_meta = None
+            self._was_hidden_before_break = False
+            self._pre_break_window_state = None
+            self._was_break_preview = False
+            self._prev_foreground_hwnd = None
 
-            if should_stay_visible:
-                self._is_window_hidden = False
-                self._was_hidden_before_break = False
-                self._was_break_preview = False
-                self.show_window()
-            else:
-                self._was_hidden_before_break = False
-                self._was_break_preview = False
-                self.hide_window()
+            try:
+                # Cloak first so style/overlay transitions never flash the dashboard
+                if hwnd:
+                    self._set_window_alpha_cloak(hwnd, 0)
 
-                # Restore focus to previous foreground window
-                prev_h = getattr(self, "_prev_foreground_hwnd", None)
-                self._prev_foreground_hwnd = None
-                if prev_h and user32.IsWindow(prev_h):
-                    try:
-                        force_foreground_window(prev_h)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                if target_state == "hidden":
+                    # Hide FIRST while still cloaked, restore styles with WS_VISIBLE cleared, THEN clear JS overlay
+                    def _restore_hidden_form():
+                        from System.Drawing import Rectangle
+                        import System.Windows.Forms as WinForms
+
+                        form = self._window.native
+                        form.SuspendLayout()
+                        form.TopMost = False
+                        form.Hide()
+                        if saved_form_meta:
+                            form.FormBorderStyle = saved_form_meta["border_style"]
+                            form.MinimumSize = saved_form_meta["min_size"]
+                            form.MaximumSize = saved_form_meta["max_size"]
+                            form.WindowState = WinForms.FormWindowState.Normal
+                            form.Bounds = saved_form_meta["bounds"]
+                        elif saved_rect:
+                            x, y, w, h = saved_rect
+                            form.Bounds = Rectangle(x, y, max(460, w), max(360, h))
+                        form.ResumeLayout(True)
+
+                    self._invoke_on_ui_thread(_restore_hidden_form)
+
+                    if hwnd:
+                        user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                        if saved_rect:
+                            x, y, w, h = saved_rect
+                            hidden_style = (saved_style or 0x10CF0000) & ~0x10000000  # strip WS_VISIBLE
+                            user32.SetWindowLongW(hwnd, -16, hidden_style)
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),  # HWND_NOTOPMOST
+                                x,
+                                y,
+                                max(460, w),
+                                max(360, h),
+                                0x0080 | 0x0020 | 0x0010,  # SWP_HIDEWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE
+                            )
+                        self._clear_window_alpha_cloak(hwnd, saved_ex_style)
+
+                    self._push_break_state_to_webview(None, wait_ms=0.0)
+                    self.hide_window()
+                    if prev_fg and user32.IsWindow(prev_fg):
+                        try:
+                            force_foreground_window(prev_fg)
+                        except Exception:
+                            pass
+                    return
+
+                # For minimized / background / foreground: clear break overlay while cloaked at alpha=0
+                self._push_break_state_to_webview(None, wait_ms=160.0)
+
+                def _restore_normal_form():
+                    from System.Drawing import Rectangle
+                    import System.Windows.Forms as WinForms
+
+                    form = self._window.native
+                    form.SuspendLayout()
+                    form.TopMost = bool(saved_form_meta["top_most"]) if saved_form_meta else False
+                    if saved_form_meta:
+                        form.FormBorderStyle = saved_form_meta["border_style"]
+                        form.MinimumSize = saved_form_meta["min_size"]
+                        form.MaximumSize = saved_form_meta["max_size"]
+                        form.WindowState = WinForms.FormWindowState.Normal
+                        form.Bounds = saved_form_meta["bounds"]
+                    elif saved_rect:
+                        x, y, w, h = saved_rect
+                        form.Bounds = Rectangle(x, y, max(460, w), max(360, h))
+                    form.ResumeLayout(True)
+                    form.PerformLayout()
+
+                self._invoke_on_ui_thread(_restore_normal_form)
+
+                if hwnd and saved_rect:
+                    x, y, w, h = saved_rect
+                    style = (saved_style or 0x10CF0000) & ~0x20000000  # strip WS_MINIMIZE before normal rect
+                    user32.SetWindowLongW(hwnd, -16, style)
+                    if target_state == "minimized":
+                        user32.SetWindowPos(
+                            hwnd,
+                            ctypes.c_void_p(-2),
+                            x,
+                            y,
+                            max(460, w),
+                            max(360, h),
+                            0x0020 | 0x0010,  # SWP_FRAMECHANGED | SWP_NOACTIVATE
+                        )
+                        user32.ShowWindow(hwnd, 7)  # SW_SHOWMINNOACTIVE
+                    elif target_state == "background":
+                        user32.SetWindowPos(
+                            hwnd,
+                            ctypes.c_void_p(-2),
+                            x,
+                            y,
+                            max(460, w),
+                            max(360, h),
+                            0x0040 | 0x0020 | 0x0010,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE
+                        )
+                    else:
+                        user32.SetWindowPos(
+                            hwnd,
+                            ctypes.c_void_p(-2),
+                            x,
+                            y,
+                            max(460, w),
+                            max(360, h),
+                            0x0040 | 0x0020,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED
+                        )
+
+                if hwnd:
+                    self._clear_window_alpha_cloak(hwnd, saved_ex_style)
+
+                if target_state == "foreground":
+                    self._is_window_hidden = False
+                    self.show_window()
+                else:
+                    self._is_window_hidden = False
+                    if prev_fg and user32.IsWindow(prev_fg):
+                        try:
+                            force_foreground_window(prev_fg)
+                        except Exception:
+                            pass
+            except Exception:
+                if hwnd:
+                    self._clear_window_alpha_cloak(hwnd, saved_ex_style)
 
     # --- Native Desktop Overlays Synchronization ---
     def _sync_mini_window_overlay(self):
@@ -881,46 +1203,87 @@ class EyeGuardApp:
         self._on_blink_reminder()
 
     def _on_app_rule_trigger(self, rule_mode):
-        """Called by MagicWindowEngine when foreground app matches an Auto Dark / Smart App Rule."""
+        """Called by MagicWindowEngine when foreground app matches or leaves an Auto Dark / Smart App Rule."""
         try:
-            preset_map = {
-                "Health": (5000, 85),
-                "Office": (5500, 90),
-                "Reading": (4000, 95),
-                "Editing": (6500, 100),
-                "Cinema": (5800, 90),
-                "Gaming": (6500, 100),
-                "Bedtime": (2700, 65),
-                "Biohacker": (0, 50),
+            mode_str = str(rule_mode).strip() if rule_mode is not None else ""
+            mode_low = mode_str.lower()
+
+            # Build case-insensitive lookup combining user-edited presets + custom presets + built-ins
+            preset_lookup = {
+                "health": (5000, 85),
+                "office": (5500, 90),
+                "reading": (4000, 95),
+                "editing": (6500, 100),
+                "cinema": (5800, 90),
+                "gaming": (6500, 100),
+                "bedtime": (2700, 65),
+                "biohacker": (0, 50),
+                "natural": (6500, 100),
             }
-            if rule_mode in preset_map:
-                pk, pb = preset_map[rule_mode]
-                self._rule_override_active = True
-                self.gamma_engine.set_display(pk, pb, self.is_gray, self.is_invert, smooth=True, color_mode=self.color_filter_mode)
-            elif rule_mode == "dark":
-                self._rule_override_active = True
-                self.gamma_engine.set_display(self.current_k, self.current_b, self.is_gray, True, smooth=False, color_mode=self.color_filter_mode)
-            elif rule_mode == "grayscale":
-                self._rule_override_active = True
-                self.gamma_engine.set_display(self.current_k, self.current_b, True, self.is_invert, smooth=False, color_mode=self.color_filter_mode)
-            elif rule_mode == "warm":
-                self._rule_override_active = True
-                self.gamma_engine.set_display(3800, self.current_b, self.is_gray, self.is_invert, smooth=True, color_mode=self.color_filter_mode)
-            elif rule_mode == "exclude":
-                self._rule_override_active = True
-                self.gamma_engine.set_display(6500, 100, False, False, smooth=False, color_mode="normal")
-            elif rule_mode in AUTHENTIC_READING_THEMES or rule_mode == "custom":
-                self._rule_override_active = True
-                self.gamma_engine.set_reading_theme(rule_mode, self.custom_bg_hex, self.custom_txt_hex)
-            else:
+            for section in ("presets", "custom_presets"):
+                saved_map = self.config_mgr.get(section, default={}) or {}
+                if isinstance(saved_map, dict):
+                    for pname, pvals in saved_map.items():
+                        if isinstance(pvals, dict) and pname:
+                            pk = int(pvals.get("kelvin", pvals.get("k", 5000)))
+                            pb = int(pvals.get("brightness", pvals.get("b", 85)))
+                            preset_lookup[str(pname).strip().lower()] = (pk, pb)
+
+            if not mode_low:
                 if self._rule_override_active:
                     self._rule_override_active = False
-                    self.gamma_engine.set_reading_theme(
-                        self.active_reading_theme if self.reading_theme_scope == "fullscreen" else "normal"
+                    self.gamma_engine.deep_crimson = self.is_deep_crimson
+                    self.gamma_engine.saturation = max(0.0, min(1.0, self.current_sat / 100.0))
+                    self.gamma_engine.custom_bg_hex = self.custom_bg_hex
+                    self.gamma_engine.custom_txt_hex = self.custom_txt_hex
+                    restore_mode = (
+                        self.active_reading_theme
+                        if self.reading_theme_scope == "fullscreen"
+                        else "normal"
                     )
+                    if restore_mode == "normal" and self.color_filter_mode not in ("normal", "day", "standard"):
+                        restore_mode = self.color_filter_mode
                     self.gamma_engine.set_display(
-                        self.current_k, self.current_b, self.is_gray, self.is_invert, smooth=True
+                        self.current_k,
+                        self.current_b,
+                        self.is_gray,
+                        self.is_invert,
+                        smooth=True,
+                        color_mode=restore_mode,
                     )
+                return
+
+            if mode_low in preset_lookup:
+                pk, pb = preset_lookup[mode_low]
+                self._rule_override_active = True
+                self.gamma_engine.deep_crimson = False
+                self.gamma_engine.set_display(pk, pb, False, False, smooth=True, color_mode="normal")
+            elif mode_low == "dark":
+                self._rule_override_active = True
+                self.gamma_engine.deep_crimson = self.is_deep_crimson
+                self.gamma_engine.set_display(
+                    self.current_k, self.current_b, self.is_gray, True, smooth=False, color_mode="normal"
+                )
+            elif mode_low == "grayscale":
+                self._rule_override_active = True
+                self.gamma_engine.deep_crimson = False
+                self.gamma_engine.set_display(
+                    self.current_k, self.current_b, True, self.is_invert, smooth=False, color_mode="normal"
+                )
+            elif mode_low == "warm":
+                self._rule_override_active = True
+                self.gamma_engine.deep_crimson = False
+                self.gamma_engine.set_display(
+                    3800, self.current_b, self.is_gray, self.is_invert, smooth=True, color_mode="normal"
+                )
+            elif mode_low == "exclude":
+                self._rule_override_active = True
+                self.gamma_engine.deep_crimson = False
+                self.gamma_engine.saturation = 1.0
+                self.gamma_engine.set_display(6500, 100, False, False, smooth=False, color_mode="normal")
+            elif mode_low in AUTHENTIC_READING_THEMES or mode_low == "custom":
+                self._rule_override_active = True
+                self.gamma_engine.set_reading_theme(mode_low, self.custom_bg_hex, self.custom_txt_hex)
         except Exception:
             pass
 
@@ -1473,7 +1836,8 @@ class EyeGuardApp:
             else:
                 self._prev_foreground_hwnd = None
 
-            self._was_hidden_before_break = self._is_window_hidden
+            self._pre_break_window_state = self._capture_pre_break_window_state(main_h)
+            self._was_hidden_before_break = self._pre_break_window_state in ("hidden", "minimized")
             brk_mode = self.timer_engine.break_mode
             if not _is_running_unit_tests():
                 self._push_break_state_to_webview(self._active_break, wait_ms=120.0)
@@ -1535,10 +1899,14 @@ class EyeGuardApp:
                 "Gentle notification without locking the screen: take a deep breath and rest your eyes.",
             )
         else:
+            if not self.timer_engine.enabled:
+                return
             self._was_break_preview = True
             self.take_break_now("short_break", duration_sec=15)
             if self._active_break:
                 self._active_break["is_preview"] = True
+            else:
+                self._was_break_preview = False
 
     def take_break_now(self, break_type: str = "short_break", duration_sec: int = None):
         if not self.timer_engine.enabled:
