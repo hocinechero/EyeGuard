@@ -39,13 +39,13 @@ winget install hocinechero.EyeGuard
 
 | Package | Description | Direct Download | SHA-256 Verification |
 | :--- | :--- | :---: | :---: |
-| ⚡ **EyeGuard Portable** | **No installation required.** Extract and run `EyeGuard.exe` directly from desktop or USB drive. | [📥 **Download EyeGuard_Portable.zip**](https://github.com/hocinechero/EyeGuard/releases/download/v4.0.1/EyeGuard_Portable.zip) | [`95B3FB0B...646B67DA`](https://github.com/hocinechero/EyeGuard/releases/tag/v4.0.1) |
-| 📦 **EyeGuard Installer** | Complete Windows setup wizard with Start Menu shortcuts and optional auto-start. | [📥 **Download EyeGuard_Setup.exe**](https://github.com/hocinechero/EyeGuard/releases/download/v4.0.1/EyeGuard_Setup.exe) | [`CAD01951...A8AD5DBF`](https://github.com/hocinechero/EyeGuard/releases/tag/v4.0.1) |
+| ⚡ **EyeGuard Portable** | **No installation required.** Extract and run `EyeGuard.exe` directly from desktop or USB drive. | [📥 **Download EyeGuard_Portable.zip**](https://github.com/hocinechero/EyeGuard/releases/download/v4.0.1/EyeGuard_Portable.zip) | [`BDDA8A7A...622B295E`](https://github.com/hocinechero/EyeGuard/releases/tag/v4.0.1) |
+| 📦 **EyeGuard Installer** | Complete Windows setup wizard with Start Menu shortcuts and optional auto-start. | [📥 **Download EyeGuard_Setup.exe**](https://github.com/hocinechero/EyeGuard/releases/download/v4.0.1/EyeGuard_Setup.exe) | [`44929D3D...586BEFA6`](https://github.com/hocinechero/EyeGuard/releases/tag/v4.0.1) |
 | 🪟 **Winget Package** | Official Windows Package Manager distribution ([`PR #479611`](https://github.com/microsoft/winget-pkgs/pull/479611)). | `winget install hocinechero.EyeGuard` | Microsoft Pipeline |
 
 **v4.0.1 Release SHA-256 Checksums** ([GitHub Release](https://github.com/hocinechero/EyeGuard/releases/tag/v4.0.1)):
-- `EyeGuard_Portable.zip` (`48,571,756` bytes): `95B3FB0BDBBFF01D907CF5F9F7BCA6933B0DBDD65A75F75793861BBA646B67DA`
-- `EyeGuard_Setup.exe` (`39,596,308` bytes): `CAD019517F48BD92D2A685C8DC923FFE76DEBD22F61F755524E74104A8AD5DBF`
+- `EyeGuard_Portable.zip` (`48,588,062` bytes): `BDDA8A7ABE52A00F5F26A86F4D8DB0CACAAAAB14C4A875FF8BA88AE3622B295E`
+- `EyeGuard_Setup.exe` (`39,608,481` bytes): `44929D3D1DB2F21DC7DED7E8395764F741BD63B4249A8DAC64640DC9586BEFA6`
 
 </div>
 

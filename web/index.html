@@ -1941,33 +1941,149 @@
             box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
         }
 
+        .break-top-bar {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: -4px;
+        }
+        .break-top-left {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
         #break-24h-clock {
-            position: absolute;
-            top: 16px;
-            left: 18px;
+            position: static;
             display: inline-flex;
             align-items: center;
             justify-content: center;
             font-family: var(--font-pixel);
-            font-size: 15px;
+            font-size: 13px;
             font-weight: 700;
             letter-spacing: 0.05em;
             color: #f7f4ef;
             background: rgba(255, 248, 238, 0.11);
             border: 1px solid rgba(255, 248, 238, 0.22);
-            padding: 4px 12px;
+            padding: 4px 10px;
             border-radius: var(--r-pill);
-            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        .break-meta-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 11px;
+            font-weight: 600;
+            color: #d4cdc4;
+            background: rgba(255, 248, 238, 0.08);
+            border: 1px solid rgba(255, 248, 238, 0.16);
+            padding: 4px 10px;
+            border-radius: var(--r-pill);
+        }
+        .break-audio-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 248, 238, 0.20);
+            background: rgba(255, 248, 238, 0.09);
+            color: #f7f4ef;
+            cursor: pointer;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .break-audio-btn:hover {
+            background: rgba(255, 248, 238, 0.18);
+            border-color: rgba(45, 212, 191, 0.45);
+        }
+        .break-audio-btn.is-muted {
+            color: #fca5a5;
+            border-color: rgba(248, 113, 113, 0.45);
+            background: rgba(248, 113, 113, 0.14);
+        }
+        .break-progress-svg {
+            position: absolute;
+            inset: -4px;
+            width: calc(100% + 8px);
+            height: calc(100% + 8px);
+            transform: rotate(-90deg);
+            pointer-events: none;
+        }
+        .break-progress-track {
+            fill: none;
+            stroke: rgba(255, 248, 238, 0.12);
+            stroke-width: 3.5;
+        }
+        .break-progress-arc {
+            fill: none;
+            stroke: #2dd4bf;
+            stroke-width: 3.5;
+            stroke-linecap: round;
+            transition: stroke-dashoffset 0.85s linear;
+        }
+        .break-exercise-card {
+            width: 100%;
+            background: rgba(255, 248, 238, 0.06);
+            border: 1px solid rgba(255, 248, 238, 0.14);
+            border-radius: 16px;
+            padding: 10px 14px;
+            text-align: left;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .break-exercise-card:hover {
+            background: rgba(255, 248, 238, 0.10);
+            border-color: rgba(45, 212, 191, 0.35);
+        }
+        .break-exercise-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 11px;
+            font-weight: 700;
+            color: #5eead4;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+        .break-exercise-body {
+            font-size: 12.5px;
+            color: #e6dfd6;
+            line-height: 1.45;
+        }
+        .break-kbd-hint {
+            font-size: 10.5px;
+            color: rgba(212, 205, 196, 0.72);
+            letter-spacing: 0.02em;
+            margin-top: 2px;
         }
         #break-overlay.is-windowed {
             padding: 10px;
         }
         #break-overlay.is-windowed .break-modal-glass {
-            padding: 18px 20px;
-            gap: 10px;
+            padding: 14px 18px;
+            gap: 9px;
             max-height: calc(100vh - 20px);
         }
-        #break-overlay.is-windowed #break-24h-clock {
+        #break-overlay.is-windowed .break-visual-target {
+            width: 96px;
+            height: 96px;
+        }
+        #break-overlay.is-windowed .breathing-ring-inner {
+            width: 64px;
+            height: 64px;
+        }
+        #break-overlay.is-windowed #break-countdown {
+            font-size: 38px;
+        }
+        #break-overlay.is-windowed #break-24h-clock,
+        #break-overlay.is-windowed .break-kbd-hint {
             display: none !important;
         }
 
@@ -2166,15 +2282,31 @@
     <!-- Fullscreen Glassmorphic Break Overlay Modal -->
     <div id="break-overlay" class="break-overlay-container" style="display: none;">
         <div class="break-modal-glass" style="position:relative;">
-            <div id="break-24h-clock">--:--</div>
+            <div class="break-top-bar">
+                <div class="break-top-left">
+                    <div id="break-24h-clock">--:--</div>
+                    <div id="break-meta-pill" class="break-meta-pill" style="display:none;"></div>
+                </div>
+                <button type="button" class="break-audio-btn" id="btn-break-audio" onclick="toggleBreakAudioMute()" title="Mute / Unmute break audio (M)" aria-label="Toggle break audio">
+                    <svg id="icon-break-audio" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                    </svg>
+                </button>
+            </div>
             <div>
-                <img src="assets/logo_eye.png" width="46" height="28" style="object-fit:contain; filter:drop-shadow(0 4px 10px rgba(20,184,166,0.4));" alt="EyeGuard">
+                <img src="assets/logo_eye.png" width="42" height="26" style="object-fit:contain; filter:drop-shadow(0 4px 10px rgba(20,184,166,0.4));" alt="EyeGuard">
             </div>
             <div class="break-badge-wrap">
                 <span class="break-type-badge" id="break-title">Clinical 20-20-20 Rule</span>
             </div>
 
             <div class="break-visual-target">
+                <svg class="break-progress-svg" viewBox="0 0 128 128" aria-hidden="true">
+                    <circle class="break-progress-track" cx="64" cy="64" r="59"></circle>
+                    <circle class="break-progress-arc" id="break-progress-arc" cx="64" cy="64" r="59" stroke-dasharray="370.71" stroke-dashoffset="0"></circle>
+                </svg>
                 <div class="breathing-ring-outer"></div>
                 <div class="breathing-ring-middle"></div>
                 <div class="breathing-ring-inner">
@@ -2191,11 +2323,20 @@
             <div class="break-instruction-text" id="break-instruction">
                 Look at an object 20 feet (6 meters) away to relax your ciliary muscles
             </div>
+            <div class="break-exercise-card" id="break-exercise-card" onclick="nextBreakExercise()" title="Click or press Right Arrow for next eye exercise">
+                <div class="break-exercise-head">
+                    <span id="break-exercise-title">Distant Focus · 20-20-20</span>
+                    <span id="break-exercise-step">1 / 5 · Next →</span>
+                </div>
+                <div class="break-exercise-body" id="break-exercise-body">
+                    Soften your gaze on a distant point (6m / 20ft away) and let your eye muscles fully unclench.
+                </div>
+            </div>
             <div id="break-custom-tip" style="display:none; font-size: 12px; color:var(--accent-teal-text); font-weight:500;"></div>
 
             <div id="break-pwd-box" style="display:none; flex-direction:column; align-items:center; gap:5px; width:100%;">
                 <div style="display:flex; gap:6px; align-items:center;">
-                    <input type="password" class="care-select" id="break-pwd-input" placeholder="Enter password to unlock..." style="width:170px; text-align:center;">
+                    <input type="password" class="care-select" id="break-pwd-input" placeholder="Enter password to unlock..." style="width:170px; text-align:center;" onkeydown="if(event.key==='Enter'){event.preventDefault(); submitBreakPasswordUnlock();}">
                     <button class="btn-linear btn-linear-secondary" onclick="submitBreakPasswordUnlock()">Unlock</button>
                 </div>
                 <div id="break-pwd-err" style="font-size:11px; color:#f87171;"></div>
@@ -2207,10 +2348,14 @@
                         onclick="handleInstantSkipClick()">
                     Skip Break
                 </button>
-                <button class="btn-linear btn-linear-primary break-btn" id="btn-break-postpone" onclick="postponeBreak()">
+                <button class="btn-linear btn-linear-secondary break-btn" id="btn-break-postpone-1m" onclick="postponeBreak(1)">
+                    +1m
+                </button>
+                <button class="btn-linear btn-linear-primary break-btn" id="btn-break-postpone" onclick="postponeBreak(5)">
                     Postpone 5 Min
                 </button>
             </div>
+            <div id="break-kbd-hint" class="break-kbd-hint">Esc Skip · P +5m · → Next Exercise · M Mute</div>
             <div id="strict-break-notice" style="display:none; font-size:11px; color:#f87171;">
                 Strict Break Mode is active — break cannot be skipped.
             </div>
@@ -6350,9 +6495,107 @@
         ];
 
         window.__eyeguardBreakPaintedId = null;
+        let breakExerciseInterval = null;
+        let breakExerciseList = [];
+        let breakExerciseIdx = 0;
+        let activeBreakMode = 'fullscreen';
+        let activeBreakMeta = {};
+        let breakAudioMuted = false;
+
+        const BREAK_EXERCISES = {
+            blink_20_20: [
+                { title: 'Distant Focus · 20-20-20', body: 'Fix your gaze on a distant object at least 6 meters (20 feet) away to release lens tension.' },
+                { title: 'Full Slow Blinks', body: 'Close your eyelids completely for 2 seconds, open gently, and repeat 3 times to refresh the tear film.' },
+                { title: 'Horizon Scan', body: 'Sweep your eyes slowly across the farthest edge of the room without moving your head.' }
+            ],
+            short_break: [
+                { title: 'Distant Focus · 20-20-20', body: 'Look out a window or across the room to let your ciliary focusing muscles fully relax.' },
+                { title: 'Warm Palming', body: 'Cup warm palms lightly over closed eyes (no pressure) for 15 seconds in soothing darkness.' },
+                { title: 'Slow Complete Blinks', body: 'Perform 5 deliberate, full blinks to restore lipid tear protection and reduce ocular dryness.' },
+                { title: 'Figure-8 Eye Mobility', body: 'Trace a wide, slow imaginary figure-8 across the room with your eyes, then reverse direction.' },
+                { title: 'Posture & Shoulder Drop', body: 'Unclench your jaw, drop your shoulders away from your ears, and sit tall with a relaxed neck.' }
+            ],
+            long_break: [
+                { title: 'Stand & Step Away', body: 'Leave your desk, walk across the room, and look at natural daylight or distant scenery.' },
+                { title: 'Hydration & Micro-Stretch', body: 'Drink a glass of water and gently roll your shoulders backward 5 times to boost circulation.' },
+                { title: 'Neck & Upper Back Release', body: 'Tilt each ear slowly toward your shoulder for 10 seconds to relieve screen-posture strain.' },
+                { title: 'Near-to-Far Accommodation', body: 'Focus on your thumb at arm\'s length for 3s, then shift to a far object for 5s; repeat 4 times.' },
+                { title: 'Deep 4-4-4 Breathing', body: 'Breathe in smoothly for 4s, hold softly for 4s, and exhale slowly for 4s to reset nervous focus.' }
+            ]
+        };
+
+        function renderBreakExercise() {
+            const titleEl = document.getElementById('break-exercise-title');
+            const stepEl = document.getElementById('break-exercise-step');
+            const bodyEl = document.getElementById('break-exercise-body');
+            if (!breakExerciseList.length || !titleEl || !bodyEl) return;
+            const item = breakExerciseList[breakExerciseIdx % breakExerciseList.length];
+            titleEl.innerText = item.title;
+            bodyEl.innerText = item.body;
+            if (stepEl) {
+                stepEl.innerText = `${(breakExerciseIdx % breakExerciseList.length) + 1} / ${breakExerciseList.length} · Next →`;
+            }
+        }
+
+        function nextBreakExercise() {
+            if (!breakExerciseList.length) return;
+            breakExerciseIdx = (breakExerciseIdx + 1) % breakExerciseList.length;
+            renderBreakExercise();
+        }
+
+        function updateBreakAudioButtonUI(muted) {
+            breakAudioMuted = !!muted;
+            const btn = document.getElementById('btn-break-audio');
+            const icon = document.getElementById('icon-break-audio');
+            if (btn) btn.classList.toggle('is-muted', breakAudioMuted);
+            if (icon) {
+                icon.innerHTML = breakAudioMuted
+                    ? '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line>'
+                    : '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>';
+            }
+        }
+
+        async function toggleBreakAudioMute() {
+            if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_break_audio) {
+                try {
+                    const res = await window.pywebview.api.toggle_break_audio();
+                    updateBreakAudioButtonUI(res && res.muted);
+                    return;
+                } catch (e) {}
+            }
+            updateBreakAudioButtonUI(!breakAudioMuted);
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (!document.body.classList.contains('in-break-mode')) return;
+            const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+            if (e.key === 'ArrowRight' || e.key === ' ') {
+                e.preventDefault();
+                nextBreakExercise();
+            } else if (e.key === 'm' || e.key === 'M') {
+                e.preventDefault();
+                toggleBreakAudioMute();
+            } else if (e.key === 'Escape' && activeBreakMode !== 'strict') {
+                const pwdBox = document.getElementById('break-pwd-box');
+                const needPwd = pwdBox && pwdBox.style.display !== 'none';
+                const reqHold = !!activeBreakMeta.require_hold_skip || (document.getElementById('opt-tm-hold3s') && document.getElementById('opt-tm-hold3s').checked);
+                if (!needPwd && !reqHold) {
+                    e.preventDefault();
+                    skipBreak();
+                }
+            } else if ((e.key === 'p' || e.key === 'P') && activeBreakMode !== 'strict') {
+                const btnP = document.getElementById('btn-break-postpone');
+                if (btnP && btnP.style.display !== 'none') {
+                    e.preventDefault();
+                    postponeBreak(5);
+                }
+            }
+        });
 
         window.onBreakTrigger = function(breakType, durationSec, modeOverride, breakMeta) {
             const meta = breakMeta || {};
+            activeBreakMeta = meta;
             const breakId = meta.id || null;
             if (breakId && lastHandledBreakId === breakId) {
                 if (window.__eyeguardBreakPaintedId !== breakId) {
@@ -6372,16 +6615,51 @@
 
             document.body.classList.add('in-break-mode');
             const mode = modeOverride || meta.mode || currentBreakMode || 'fullscreen';
+            activeBreakMode = mode;
             overlay.classList.toggle('is-windowed', mode === 'windowed');
+            updateBreakAudioButtonUI(false);
 
             const clock24Init = document.getElementById('break-24h-clock');
-            if (clock24Init) {
-                const show24Init = !document.getElementById('opt-brk-24h') || document.getElementById('opt-brk-24h').checked;
+            const show24Init = !document.getElementById('opt-brk-24h') || document.getElementById('opt-brk-24h').checked;
+            const syncLiveClock = () => {
+                if (!clock24Init) return;
                 if (show24Init && mode !== 'windowed') {
                     clock24Init.innerText = new Date().toTimeString().slice(0, 5);
                     clock24Init.style.display = 'inline-flex';
                 } else {
                     clock24Init.style.display = 'none';
+                }
+            };
+            syncLiveClock();
+
+            // Session cycle & resume timestamp pill
+            const metaPill = document.getElementById('break-meta-pill');
+            if (metaPill) {
+                const resumeAt = new Date(Date.now() + dur * 1000).toTimeString().slice(0, 5);
+                const cycTotal = Math.max(1, parseInt(meta.long_break_cycles) || 4);
+                const cycNum = Math.min(cycTotal, (parseInt(meta.cycle_count) || 0) + 1);
+                metaPill.innerText = `Cycle ${cycNum}/${cycTotal} · Resumes ${resumeAt}`;
+                metaPill.style.display = 'inline-flex';
+            }
+
+            // Guided eye/posture exercises tailored to break type
+            breakExerciseList = BREAK_EXERCISES[activeBreakType] || BREAK_EXERCISES.short_break;
+            breakExerciseIdx = 0;
+            renderBreakExercise();
+            if (breakExerciseInterval) clearInterval(breakExerciseInterval);
+            if (dur >= 24 && breakExerciseList.length > 1) {
+                breakExerciseInterval = setInterval(nextBreakExercise, 12000);
+            }
+
+            // Optional custom user reminder tip
+            const customTipEl = document.getElementById('break-custom-tip');
+            if (customTipEl) {
+                const tipTxt = (meta.custom_tip || '').trim();
+                if (tipTxt) {
+                    customTipEl.innerText = tipTxt;
+                    customTipEl.style.display = 'block';
+                } else {
+                    customTipEl.style.display = 'none';
                 }
             }
 
@@ -6417,8 +6695,8 @@
                     modalCard.style.background = 'rgba(19, 22, 26, 0.92)';
                     modalCard.style.border = '1px solid var(--border-default)';
                     modalCard.style.boxShadow = '0 20px 52px rgba(0, 0, 0, 0.7)';
-                    modalCard.style.maxWidth = '450px';
-                    modalCard.style.width = '90%';
+                    modalCard.style.maxWidth = '480px';
+                    modalCard.style.width = '92%';
                 }
                 // Apply Custom Wallpaper or Random Nature Gradient
                 if (meta.custom_wallpaper) {
@@ -6447,27 +6725,33 @@
             }
 
             const btnPostpone = document.getElementById('btn-break-postpone');
-            if (btnPostpone) {
-                const allowDelay = meta.allow_delay !== false;
-                const maxDelays = typeof meta.max_delays === 'number' ? meta.max_delays : 3;
-                const usedDelays = typeof meta.delays_used === 'number' ? meta.delays_used : 0;
-                const remDelays = Math.max(0, maxDelays - usedDelays);
-                if (!allowDelay || remDelays <= 0) {
-                    btnPostpone.style.display = 'none';
-                } else {
+            const btnPostpone1m = document.getElementById('btn-break-postpone-1m');
+            const allowDelay = meta.allow_delay !== false;
+            const maxDelays = typeof meta.max_delays === 'number' ? meta.max_delays : 3;
+            const usedDelays = typeof meta.delays_used === 'number' ? meta.delays_used : 0;
+            const remDelays = Math.max(0, maxDelays - usedDelays);
+            if (!allowDelay || remDelays <= 0) {
+                if (btnPostpone) btnPostpone.style.display = 'none';
+                if (btnPostpone1m) btnPostpone1m.style.display = 'none';
+            } else {
+                if (btnPostpone) {
                     btnPostpone.style.display = 'inline-flex';
                     btnPostpone.innerText = `${i18n[currentLang].btnBreakPostpone} (${remDelays})`;
                 }
+                if (btnPostpone1m) btnPostpone1m.style.display = 'inline-flex';
             }
 
             const actionsRow = document.getElementById('break-modal-actions');
             const strictNotice = document.getElementById('strict-break-notice');
+            const kbdHint = document.getElementById('break-kbd-hint');
             if (mode === 'strict') {
                 if (actionsRow) actionsRow.style.display = 'none';
                 if (strictNotice) strictNotice.style.display = 'block';
+                if (kbdHint) kbdHint.style.display = 'none';
             } else {
                 if (actionsRow) actionsRow.style.display = 'flex';
                 if (strictNotice) strictNotice.style.display = 'none';
+                if (kbdHint) kbdHint.style.display = (mode === 'windowed') ? 'none' : 'block';
             }
 
             const d = i18n[currentLang];
@@ -6486,6 +6770,8 @@
             }
 
             let remaining = dur;
+            const progressArc = document.getElementById('break-progress-arc');
+            const arcCirc = 2 * Math.PI * 59; // 370.71
             const updateCount = () => {
                 const m = Math.floor(remaining / 60);
                 const s = remaining % 60;
@@ -6493,6 +6779,11 @@
                 const sStr = s < 10 ? '0' + s : s;
                 const cEl = document.getElementById('break-countdown');
                 if (cEl) cEl.innerText = `${mStr}:${sStr}`;
+                if (progressArc) {
+                    const frac = Math.max(0, Math.min(1, remaining / dur));
+                    progressArc.style.strokeDashoffset = (arcCirc * (1 - frac)).toFixed(2);
+                }
+                syncLiveClock();
             };
             updateCount();
 
@@ -6551,6 +6842,10 @@
             if (breakBreathingInterval) {
                 clearInterval(breakBreathingInterval);
                 breakBreathingInterval = null;
+            }
+            if (breakExerciseInterval) {
+                clearInterval(breakExerciseInterval);
+                breakExerciseInterval = null;
             }
             const overlay = document.getElementById('break-overlay');
             if (overlay) {

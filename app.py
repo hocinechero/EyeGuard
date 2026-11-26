@@ -378,6 +378,9 @@ class EyeGuardApp:
         self._saved_win_style = None
         self._saved_win_ex_style = None
         self._saved_form_meta = None
+        self._saved_was_maximized = False
+        self._kiosk_guard_stop = threading.Event()
+        self._break_audio_muted = False
         self._break_ui_lock = threading.RLock()
 
         # Connect Timer Engine Callbacks
@@ -467,14 +470,29 @@ class EyeGuardApp:
             pass
         return 0
 
+    def _get_window_dpi_scale(self, hwnd: int) -> float:
+        """Returns the DPI scale factor for hwnd (e.g., 1.0 at 96 DPI, 1.5 at 144 DPI)."""
+        try:
+            if hwnd and hasattr(user32, "GetDpiForWindow"):
+                dpi = int(user32.GetDpiForWindow(hwnd) or 0)
+                if 72 <= dpi <= 480:
+                    return dpi / 96.0
+        except Exception:
+            pass
+        return 1.0
+
     def _ensure_window_within_workarea(self, hwnd: int):
         """
-        Enforces strict work-area constraints (never obscuring or overlapping the taskbar).
-        If the window was maximized or stretched too tall, safely clamps and centers it.
+        Keeps non-maximized windows inside the monitor work-area without shrinking
+        DPI-scaled normal windows or un-maximizing maximized windows.
         """
         if not hwnd or not user32.IsWindow(hwnd):
             return
         try:
+            # Never shrink or reposition a deliberately maximized window
+            if user32.IsZoomed(hwnd):
+                return
+
             hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
             if not hmon:
                 return
@@ -501,33 +519,32 @@ class EyeGuardApp:
 
             curr_w = rc.right - rc.left
             curr_h = rc.bottom - rc.top
+            dpi_scale = self._get_window_dpi_scale(hwnd)
+            default_w = min(work_w - 24, max(540, int(920 * dpi_scale)))
+            default_h = min(work_h - 24, max(420, int(660 * dpi_scale)))
 
-            mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top
             needs_reposition = False
             target_w = curr_w
             target_h = curr_h
             target_x = rc.left
             target_y = rc.top
 
-            # If window is excessively large (greater than work area or >= 95% of screen height)
-            if curr_w > work_w or curr_h > work_h or (curr_h >= int(mon_h * 0.95)):
-                target_w = min(920, max(460, int(work_w * 0.85)))
-                target_h = min(640, max(360, int(work_h * 0.88)))
-                target_x = mi.rcWork.left + (work_w - target_w) // 2
-                target_y = mi.rcWork.top + (work_h - target_h) // 2
+            # Only clamp when the non-maximized window genuinely exceeds the work area
+            if curr_w > work_w + 16 or curr_h > work_h + 16:
+                target_w = min(curr_w, default_w) if curr_w > work_w + 16 else curr_w
+                target_h = min(curr_h, default_h) if curr_h > work_h + 16 else curr_h
+                target_x = mi.rcWork.left + max(0, (work_w - target_w) // 2)
+                target_y = mi.rcWork.top + max(0, (work_h - target_h) // 2)
                 needs_reposition = True
             else:
-                if target_h > work_h:
-                    target_h = min(640, max(360, int(work_h * 0.88)))
-                    needs_reposition = True
                 if target_y + target_h > mi.rcWork.bottom:
-                    target_y = mi.rcWork.bottom - target_h
+                    target_y = max(mi.rcWork.top, mi.rcWork.bottom - target_h)
                     needs_reposition = True
                 if target_y < mi.rcWork.top:
                     target_y = mi.rcWork.top
                     needs_reposition = True
                 if target_x + target_w > mi.rcWork.right:
-                    target_x = mi.rcWork.right - target_w
+                    target_x = max(mi.rcWork.left, mi.rcWork.right - target_w)
                     needs_reposition = True
                 if target_x < mi.rcWork.left:
                     target_x = mi.rcWork.left
@@ -559,6 +576,7 @@ class EyeGuardApp:
                     pass
             return
         self._is_window_hidden = False
+        was_zoomed = bool(hwnd and user32.IsZoomed(hwnd))
         if hwnd:
             try:
                 user32.SetWindowPos(
@@ -567,19 +585,26 @@ class EyeGuardApp:
                     0, 0, 0, 0,
                     0x0001 | 0x0002 | 0x0040  # SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
                 )
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                if was_zoomed:
+                    user32.ShowWindow(hwnd, 3)  # SW_SHOWMAXIMIZED
+                elif user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                else:
+                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
             except Exception:
                 pass
         if self._window:
             try:
                 self._window.show()
-                self._window.restore()
+                if not was_zoomed and hwnd and user32.IsIconic(hwnd):
+                    self._window.restore()
             except Exception:
                 pass
         if hwnd:
             try:
                 force_foreground_window(hwnd)
-                self._ensure_window_within_workarea(hwnd)
+                if not was_zoomed:
+                    self._ensure_window_within_workarea(hwnd)
             except Exception:
                 pass
 
@@ -731,23 +756,56 @@ class EyeGuardApp:
         except Exception:
             pass
 
-    def _get_primary_monitor_center_pct(self) -> Tuple[float, float]:
+    def _get_primary_monitor_center_pct(self, ref_hwnd: Optional[int] = None) -> Tuple[float, float]:
         """
-        Calculates the geometric center of the Primary Monitor expressed as percentages
-        (0..100) of the total multi-monitor Virtual Screen span so the break card
-        windowlet always appears centered on the main monitor.
+        Calculates the geometric center of the active display (where the user was working
+        or cursor resides, falling back to Primary Monitor) expressed as percentages (0..100)
+        of the total multi-monitor Virtual Screen span so the break card is always centered
+        on the user's current screen.
         """
         try:
             vx, vy, vw, vh = self._get_virtual_screen_bounds()
-            pw = user32.GetSystemMetrics(0)   # SM_CXSCREEN (Primary monitor width)
-            ph = user32.GetSystemMetrics(1)   # SM_CYSCREEN (Primary monitor height)
-            if vw > 0 and vh > 0 and pw > 0 and ph > 0:
-                cx_pct = (((0.0 - vx) + (pw / 2.0)) / float(vw)) * 100.0
-                cy_pct = (((0.0 - vy) + (ph / 2.0)) / float(vh)) * 100.0
-                return (
-                    round(max(10.0, min(90.0, cx_pct)), 2),
-                    round(max(10.0, min(90.0, cy_pct)), 2),
-                )
+            if vw > 0 and vh > 0:
+                class _CMONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD),
+                    ]
+
+                hmon = 0
+                if ref_hwnd and user32.IsWindow(ref_hwnd):
+                    hmon = user32.MonitorFromWindow(ref_hwnd, 2)
+                if not hmon:
+                    pt = wintypes.POINT()
+                    if user32.GetCursorPos(ctypes.byref(pt)):
+                        hmon = user32.MonitorFromPoint(pt, 2)
+                if not hmon:
+                    hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+                if hmon:
+                    mi = _CMONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_CMONITORINFO)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        mr = mi.rcMonitor
+                        mw = mr.right - mr.left
+                        mh = mr.bottom - mr.top
+                        if mw > 0 and mh > 0:
+                            cx_pct = (((mr.left - vx) + (mw / 2.0)) / float(vw)) * 100.0
+                            cy_pct = (((mr.top - vy) + (mh / 2.0)) / float(vh)) * 100.0
+                            return (
+                                round(max(10.0, min(90.0, cx_pct)), 2),
+                                round(max(10.0, min(90.0, cy_pct)), 2),
+                            )
+                pw = user32.GetSystemMetrics(0)
+                ph = user32.GetSystemMetrics(1)
+                if pw > 0 and ph > 0:
+                    cx_pct = (((0.0 - vx) + (pw / 2.0)) / float(vw)) * 100.0
+                    cy_pct = (((0.0 - vy) + (ph / 2.0)) / float(vh)) * 100.0
+                    return (
+                        round(max(10.0, min(90.0, cx_pct)), 2),
+                        round(max(10.0, min(90.0, cy_pct)), 2),
+                    )
         except Exception:
             pass
         return (50.0, 50.0)
@@ -825,18 +883,53 @@ class EyeGuardApp:
                 ("rcNormalPosition", wintypes.RECT),
             ]
 
-        if user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
-            wp = WINDOWPLACEMENT()
-            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
-            if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
-                nr = wp.rcNormalPosition
-                w = max(540, nr.right - nr.left)
-                h = max(420, nr.bottom - nr.top)
-                if w < 10000 and h < 10000:
-                    return (nr.left, nr.top, w, h)
+        # Always prefer rcNormalPosition so maximized/minimized/hidden windows preserve true normal bounds
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            nr = wp.rcNormalPosition
+            w = nr.right - nr.left
+            h = nr.bottom - nr.top
+            if 460 <= w < 10000 and 360 <= h < 10000:
+                return (int(nr.left), int(nr.top), int(w), int(h))
         rc = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rc))
-        return (rc.left, rc.top, max(540, rc.right - rc.left), max(420, rc.bottom - rc.top))
+        return (int(rc.left), int(rc.top), max(540, int(rc.right - rc.left)), max(420, int(rc.bottom - rc.top)))
+
+    def _start_break_topmost_guard(self, hwnd: int, strict: bool, target_bounds: Tuple[int, int, int, int]):
+        """Keeps fullscreen/strict break above Windows Taskbar and popups without stealing focus unnecessarily."""
+        self._kiosk_guard_stop.clear()
+        tx, ty, tw, th = target_bounds
+
+        def _guard_loop():
+            while not self._kiosk_guard_stop.wait(0.65):
+                if not getattr(self, "_in_break_kiosk_mode", False):
+                    break
+                try:
+                    if not hwnd or not user32.IsWindow(hwnd):
+                        break
+                    # Re-assert HWND_TOPMOST above taskbar and stray notifications
+                    user32.SetWindowPos(
+                        hwnd,
+                        ctypes.c_void_p(-1),  # HWND_TOPMOST
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        0x0010 | 0x0200,  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                    )
+                    if strict and user32.GetForegroundWindow() != hwnd:
+                        force_foreground_window(hwnd)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_guard_loop, name="EyeGuard-KioskGuard", daemon=True).start()
+
+    def _stop_break_topmost_guard(self):
+        try:
+            self._kiosk_guard_stop.set()
+        except Exception:
+            pass
 
     def _enter_fullscreen_kiosk_mode(self, transparency_pct: int = 100, mode: str = "fullscreen"):
         with self._break_ui_lock:
@@ -847,6 +940,7 @@ class EyeGuardApp:
                 if not getattr(self, "_in_break_kiosk_mode", False):
                     if self._pre_break_window_state is None:
                         self._pre_break_window_state = self._capture_pre_break_window_state(hwnd)
+                    self._saved_was_maximized = bool(user32.IsZoomed(hwnd))
                     self._saved_win_rect = self._get_normal_window_rect(hwnd)
                     self._saved_win_style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
                     self._saved_win_ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
@@ -871,9 +965,11 @@ class EyeGuardApp:
                             "min_size": form.MinimumSize,
                             "max_size": form.MaximumSize,
                             "top_most": form.TopMost,
-                            "bounds": form.Bounds,
+                            "bounds": form.RestoreBounds if form.WindowState != WinForms.FormWindowState.Normal else form.Bounds,
                             "window_state": form.WindowState,
                         }
+                        if form.WindowState == WinForms.FormWindowState.Maximized:
+                            self._saved_was_maximized = True
                     form.SuspendLayout()
                     form.MinimumSize = Size(0, 0)
                     form.MaximumSize = Size(0, 0)
@@ -898,8 +994,11 @@ class EyeGuardApp:
 
                 used_winforms = self._invoke_on_ui_thread(_apply_kiosk_form)
 
-                # Enforce exact pixel geometry via Win32 (handles multi-monitor negative coordinates cleanly)
-                user32.SetWindowLongW(hwnd, -16, 0x90000000)  # WS_POPUP | WS_VISIBLE
+                # Enforce exact pixel geometry via Win32 (handles multi-monitor negative coordinates cleanly).
+                # Only overwrite GWL_STYLE directly when WinForms STA path is unavailable so WinForms'
+                # internal WS_OVERLAPPEDWINDOW / WS_MAXIMIZEBOX state stays intact for clean restoration.
+                if not used_winforms:
+                    user32.SetWindowLongW(hwnd, -16, 0x90000000)  # WS_POPUP | WS_VISIBLE
                 user32.SetWindowPos(
                     hwnd,
                     ctypes.c_void_p(-1),  # HWND_TOPMOST
@@ -907,7 +1006,7 @@ class EyeGuardApp:
                     target_y,
                     target_w,
                     target_h,
-                    0x0020 | 0x0040 | 0x0010,  # SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE
+                    0x0020 | 0x0040 | 0x0010 | 0x0200,  # SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER
                 )
                 if not used_winforms and self._window:
                     try:
@@ -922,7 +1021,7 @@ class EyeGuardApp:
                         target_y,
                         target_w,
                         target_h,
-                        0x0020 | 0x0040 | 0x0010,
+                        0x0020 | 0x0040 | 0x0010 | 0x0200,
                     )
 
                 self._is_window_hidden = False
@@ -942,12 +1041,21 @@ class EyeGuardApp:
                     self._set_window_alpha_cloak(hwnd, int(round((pct / 100.0) * 255)))
 
                 force_foreground_window(hwnd)
+
+                # Step 5: Keep fullscreen/strict breaks persistently above Windows Taskbar
+                if mode in ("fullscreen", "strict") and not _is_running_unit_tests():
+                    self._start_break_topmost_guard(
+                        hwnd,
+                        strict=(mode == "strict"),
+                        target_bounds=(target_x, target_y, target_w, target_h),
+                    )
             except Exception:
                 # Never leave the window permanently stuck at alpha=0 on an unexpected error
                 self._clear_window_alpha_cloak(hwnd, self._saved_win_ex_style)
 
     def _exit_fullscreen_kiosk_mode(self, is_preview: bool = False):
         with self._break_ui_lock:
+            self._stop_break_topmost_guard()
             if not getattr(self, "_in_break_kiosk_mode", False) and not self._saved_win_rect:
                 return
             self._in_break_kiosk_mode = False
@@ -966,12 +1074,14 @@ class EyeGuardApp:
             saved_style = self._saved_win_style
             saved_ex_style = self._saved_win_ex_style
             saved_form_meta = self._saved_form_meta
+            was_maximized = bool(getattr(self, "_saved_was_maximized", False))
             prev_fg = getattr(self, "_prev_foreground_hwnd", None)
 
             self._saved_win_rect = None
             self._saved_win_style = None
             self._saved_win_ex_style = None
             self._saved_form_meta = None
+            self._saved_was_maximized = False
             self._was_hidden_before_break = False
             self._pre_break_window_state = None
             self._was_break_preview = False
@@ -998,6 +1108,8 @@ class EyeGuardApp:
                             form.MaximumSize = saved_form_meta["max_size"]
                             form.WindowState = WinForms.FormWindowState.Normal
                             form.Bounds = saved_form_meta["bounds"]
+                            if was_maximized:
+                                form.WindowState = WinForms.FormWindowState.Maximized
                         elif saved_rect:
                             x, y, w, h = saved_rect
                             form.Bounds = Rectangle(x, y, max(460, w), max(360, h))
@@ -1052,51 +1164,86 @@ class EyeGuardApp:
                         form.Bounds = Rectangle(x, y, max(460, w), max(360, h))
                     form.ResumeLayout(True)
                     form.PerformLayout()
+                    if was_maximized and target_state in ("foreground", "background"):
+                        form.WindowState = WinForms.FormWindowState.Maximized
+                    wv = getattr(form, "webview", None)
+                    if wv is not None:
+                        try:
+                            wv.Dock = WinForms.DockStyle.Fill
+                            wv.Bounds = form.ClientRectangle
+                        except Exception:
+                            pass
 
-                self._invoke_on_ui_thread(_restore_normal_form)
+                used_winforms = self._invoke_on_ui_thread(_restore_normal_form)
 
                 if hwnd and saved_rect:
                     x, y, w, h = saved_rect
-                    style = (saved_style or 0x10CF0000) & ~0x20000000  # strip WS_MINIMIZE before normal rect
-                    user32.SetWindowLongW(hwnd, -16, style)
+                    style = (saved_style or 0x10CF0000) & ~0x20000000  # strip WS_MINIMIZE
+                    if not was_maximized:
+                        style &= ~0x01000000  # strip WS_MAXIMIZE when restoring normal size
+                    if not used_winforms:
+                        user32.SetWindowLongW(hwnd, -16, style)
                     if target_state == "minimized":
-                        user32.SetWindowPos(
-                            hwnd,
-                            ctypes.c_void_p(-2),
-                            x,
-                            y,
-                            max(460, w),
-                            max(360, h),
-                            0x0020 | 0x0010,  # SWP_FRAMECHANGED | SWP_NOACTIVATE
-                        )
+                        if not used_winforms:
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),
+                                x,
+                                y,
+                                max(460, w),
+                                max(360, h),
+                                0x0020 | 0x0010,  # SWP_FRAMECHANGED | SWP_NOACTIVATE
+                            )
                         user32.ShowWindow(hwnd, 7)  # SW_SHOWMINNOACTIVE
                     elif target_state == "background":
-                        user32.SetWindowPos(
-                            hwnd,
-                            ctypes.c_void_p(-2),
-                            x,
-                            y,
-                            max(460, w),
-                            max(360, h),
-                            0x0040 | 0x0020 | 0x0010,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE
-                        )
+                        if was_maximized:
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),
+                                0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0020 | 0x0010,  # NOSIZE | NOMOVE | FRAMECHANGED | NOACTIVATE
+                            )
+                            user32.ShowWindow(hwnd, 8)  # SW_SHOWNA (preserves Maximized without activating)
+                        else:
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),
+                                x,
+                                y,
+                                max(460, w),
+                                max(360, h),
+                                0x0040 | 0x0020 | 0x0010,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE
+                            )
                     else:
-                        user32.SetWindowPos(
-                            hwnd,
-                            ctypes.c_void_p(-2),
-                            x,
-                            y,
-                            max(460, w),
-                            max(360, h),
-                            0x0040 | 0x0020,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED
-                        )
+                        if was_maximized:
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),
+                                0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0020,  # NOSIZE | NOMOVE | FRAMECHANGED
+                            )
+                            user32.ShowWindow(hwnd, 3)  # SW_SHOWMAXIMIZED
+                        else:
+                            user32.SetWindowPos(
+                                hwnd,
+                                ctypes.c_void_p(-2),
+                                x,
+                                y,
+                                max(460, w),
+                                max(360, h),
+                                0x0040 | 0x0020,  # SWP_SHOWWINDOW | SWP_FRAMECHANGED
+                            )
 
                 if hwnd:
                     self._clear_window_alpha_cloak(hwnd, saved_ex_style)
 
                 if target_state == "foreground":
                     self._is_window_hidden = False
-                    self.show_window()
+                    if hwnd and used_winforms:
+                        # Exact pre-break geometry/maximized state is already restored; just focus cleanly
+                        force_foreground_window(hwnd)
+                    else:
+                        self.show_window()
                 else:
                     self._is_window_hidden = False
                     if prev_fg and user32.IsWindow(prev_fg):
@@ -1797,7 +1944,15 @@ class EyeGuardApp:
                 except Exception:
                     cust_wp_url = ""
 
-            cx_pct, cy_pct = self._get_primary_monitor_center_pct()
+            main_h = self._get_main_hwnd()
+            fg = user32.GetForegroundWindow()
+            if fg and fg != main_h:
+                self._prev_foreground_hwnd = fg
+            else:
+                self._prev_foreground_hwnd = None
+
+            cx_pct, cy_pct = self._get_primary_monitor_center_pct(ref_hwnd=self._prev_foreground_hwnd)
+            self._break_audio_muted = False
             self._active_break = {
                 "type": b_str,
                 "duration": int(duration_sec),
@@ -1821,6 +1976,12 @@ class EyeGuardApp:
                 )
                 if self.timer_engine.allow_delay_timer
                 else 0,
+                "cycle_count": int(getattr(self.timer_engine, "cycles_completed", 0)),
+                "long_break_cycles": int(getattr(self.timer_engine, "long_break_cycles", 4)),
+                "sound_enabled": bool(self.timer_engine.sound_enabled),
+                "music_enabled": bool(tm_cfg.get("play_music_during_break", False)),
+                "custom_tip": str(tm_cfg.get("custom_break_tip", "")).strip(),
+                "require_hold_skip": bool(tm_cfg.get("hold_3s_to_skip", False)),
             }
 
             if getattr(self, "_was_break_preview", False):
@@ -1828,13 +1989,6 @@ class EyeGuardApp:
 
             if tm_cfg.get("play_music_during_break", False):
                 self.audio_player.start_break_music(str(tm_cfg.get("break_music_path", "")))
-
-            main_h = self._get_main_hwnd()
-            fg = user32.GetForegroundWindow()
-            if fg and fg != main_h:
-                self._prev_foreground_hwnd = fg
-            else:
-                self._prev_foreground_hwnd = None
 
             self._pre_break_window_state = self._capture_pre_break_window_state(main_h)
             self._was_hidden_before_break = self._pre_break_window_state in ("hidden", "minimized")
@@ -1849,14 +2003,16 @@ class EyeGuardApp:
     def _on_break_end(self):
         last_break = self._active_break
         is_prev = bool(last_break and last_break.get("is_preview")) or getattr(self, "_was_break_preview", False)
+        muted = bool(getattr(self, "_break_audio_muted", False))
         self._active_break = None
+        self._break_audio_muted = False
         self.audio_player.stop_break_music()
         if not _is_running_unit_tests():
             self._exit_fullscreen_kiosk_mode(is_preview=is_prev)
 
         tm_cfg = self.config_mgr.get("timer", default={}) or {}
 
-        if tm_cfg.get("play_alert_sound_end", True) and self.timer_engine.sound_enabled:
+        if not muted and tm_cfg.get("play_alert_sound_end", True) and self.timer_engine.sound_enabled:
             self.audio_player.play_alert(str(tm_cfg.get("alert_sound_path", "")))
 
         self.tray_mgr.notify(
@@ -1887,6 +2043,21 @@ class EyeGuardApp:
             )
         except Exception:
             pass
+
+    def toggle_break_audio(self) -> dict:
+        self._break_audio_muted = not bool(getattr(self, "_break_audio_muted", False))
+        tm_cfg = self.config_mgr.get("timer", default={}) or {}
+        if self._break_audio_muted:
+            try:
+                self.audio_player.stop_break_music()
+            except Exception:
+                pass
+        elif self._active_break and tm_cfg.get("play_music_during_break", False):
+            try:
+                self.audio_player.start_break_music(str(tm_cfg.get("break_music_path", "")))
+            except Exception:
+                pass
+        return {"muted": self._break_audio_muted}
 
     def trigger_break(self):
         self.take_break_now("short_break")
@@ -2917,6 +3088,9 @@ class JSBridgeApi:
     def reset_timer(self):
         self._app.reset_timer()
 
+    def toggle_break_audio(self):
+        return self._app.toggle_break_audio()
+
     def trigger_break(self):
         self._app.trigger_break()
 
@@ -3238,6 +3412,9 @@ def run_app():
 
     def on_closing():
         if not app._closing:
+            # Block Alt+F4 / close attempts while Strict Break Mode is active
+            if getattr(app, "_in_break_kiosk_mode", False) and app.timer_engine.break_mode == "strict":
+                return False
             close_to_tray = bool(
                 app.config_mgr.get("general", "close_to_tray", default=True)
             )

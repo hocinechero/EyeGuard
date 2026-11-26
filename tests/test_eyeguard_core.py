@@ -1324,6 +1324,42 @@ class TestBreakAndToastWindowBehavior(unittest.TestCase):
                 self.assertEqual(eg._get_main_hwnd(), 424242)
                 m_find.assert_not_called()
 
+            # 6. _ensure_window_within_workarea never shrinks a maximized window
+            with patch.object(app_mod.user32, "IsWindow", return_value=1), \
+                 patch.object(app_mod.user32, "IsZoomed", return_value=1), \
+                 patch.object(app_mod.user32, "SetWindowPos") as m_swp:
+                eg._ensure_window_within_workarea(100)
+                m_swp.assert_not_called()
+
+            # 7. _exit_fullscreen_kiosk_mode restores maximized state cleanly (SW_SHOWMAXIMIZED)
+            eg._in_break_kiosk_mode = True
+            eg._pre_break_window_state = "foreground"
+            eg._was_hidden_before_break = False
+            eg._was_break_preview = False
+            eg._saved_was_maximized = True
+            eg._saved_win_rect = (120, 90, 1260, 870)
+            eg._saved_win_style = 0x11CF0000
+            eg._saved_win_ex_style = 0x00000100
+            with patch.object(eg, "_get_main_hwnd", return_value=100), \
+                 patch.object(eg, "_invoke_on_ui_thread", return_value=True), \
+                 patch.object(eg, "_set_window_alpha_cloak"), \
+                 patch.object(eg, "_clear_window_alpha_cloak"), \
+                 patch.object(eg, "_push_break_state_to_webview"), \
+                 patch.object(eg, "show_window") as m_show, \
+                 patch.object(app_mod, "force_foreground_window") as m_fg, \
+                 patch.object(app_mod.user32, "ShowWindow") as m_sw, \
+                 patch.object(app_mod.user32, "SetWindowPos"):
+                eg._exit_fullscreen_kiosk_mode(is_preview=False)
+                m_sw.assert_called_with(100, 3)  # SW_SHOWMAXIMIZED
+                m_show.assert_not_called()
+                m_fg.assert_called_once_with(100)
+
+            # 8. toggle_break_audio toggles muted state cleanly
+            r1 = eg.toggle_break_audio()
+            self.assertTrue(r1["muted"])
+            r2 = eg.toggle_break_audio()
+            self.assertFalse(r2["muted"])
+
 
 if __name__ == "__main__":
     unittest.main()
